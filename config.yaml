@@ -1,0 +1,19 @@
+project:
+  name: adaptive-phishing-detection
+  random_seed: 42
+
+model:
+  name: xgboost
+
+stream:
+  window_size: 500
+
+drift:
+  enabled: true
+
+adaptation:
+  enabled: true
+
+replay:
+  enabled: true
+  buffer_size: 1000
