@@ -23,7 +23,7 @@ from . import stubs
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS_DIR = ROOT / "evaluation" / "results"
-SAMPLE_DIR = Path(__file__).resolve().parent / "data"
+SAMPLE_DIR = Path(__file__).resolve().parent 
 
 try:  # Member 1's real predictor (optional until merged)
     from models.predict import predict_url as _real_predict
