@@ -1,0 +1,7 @@
+window_id,drift,score,timestamp,f1,affected_features
+1,false,0.21,2026-10-01T10:00:00Z,0.96,
+2,false,0.25,2026-10-01T10:05:00Z,0.95,
+3,true,0.81,2026-10-01T10:10:00Z,0.88,url_length|num_subdomains
+4,false,0.30,2026-10-01T10:15:00Z,0.94,
+5,false,0.44,2026-10-01T10:20:00Z,0.93,
+6,true,0.77,2026-10-01T10:25:00Z,0.87,special_chars|entropy

@@ -1,0 +1,12 @@
+[
+  {"feature": "url_length", "points": [
+    {"bin": "0-30", "reference": 0.30, "current": 0.12},
+    {"bin": "31-60", "reference": 0.45, "current": 0.33},
+    {"bin": "61-90", "reference": 0.20, "current": 0.35},
+    {"bin": "90+", "reference": 0.05, "current": 0.20}]},
+  {"feature": "num_subdomains", "points": [
+    {"bin": "0", "reference": 0.40, "current": 0.20},
+    {"bin": "1", "reference": 0.40, "current": 0.30},
+    {"bin": "2", "reference": 0.15, "current": 0.30},
+    {"bin": "3+", "reference": 0.05, "current": 0.20}]}
+]
