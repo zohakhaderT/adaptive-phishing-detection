@@ -4,41 +4,33 @@ import ipaddress
 import joblib
 import pandas as pd
 from urllib.parse import urlparse
-
-# Load the trained model and feature columns.
-MODEL_FOLDER = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "models"
+PROJECT_ROOT = os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))
 )
-
+MODEL_FOLDER = os.path.join(PROJECT_ROOT, "models")
 MODEL_PATH = os.path.join(MODEL_FOLDER, "xgboost_baseline.joblib")
 FEATURE_COLUMNS_PATH = os.path.join(
     MODEL_FOLDER, "feature_columns.joblib"
 )
-
-
+_model = None
+_feature_columns = None
 def extract_features(url):
     url = str(url).strip()
-
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
         url = "http://" + url
-
     parsed = urlparse(url)
     hostname = parsed.hostname or ""
     path = parsed.path or ""
     query = parsed.query or ""
-
     try:
         ipaddress.ip_address(hostname)
         has_ip = 1
     except ValueError:
         has_ip = 0
-
     keywords = [
         "login", "verify", "update", "secure",
         "account", "password", "signin", "bank"
     ]
-
     return {
         "url_length": len(url),
         "hostname_length": len(hostname),
@@ -59,54 +51,30 @@ def extract_features(url):
             any(word in url.lower() for word in keywords)
         ),
     }
-
-
-def predict_url(url, model, feature_columns):
-    features = extract_features(url)
-
-    input_df = pd.DataFrame(
-        [[features[col] for col in feature_columns]],
-        columns=feature_columns
-    )
-
-    prediction = int(model.predict(input_df)[0])
-    probabilities = model.predict_proba(input_df)[0]
-
-    return {
-        "url": url,
-        "prediction": "PHISHING" if prediction == 1 else "LEGITIMATE",
-        "model_confidence": round(
-            float(probabilities[prediction]) * 100, 2
-        )
-    }
-
-
-def main():
+def _load_model():
+    global _model, _feature_columns
+    if _model is not None and _feature_columns is not None:
+        return True
     if not os.path.exists(MODEL_PATH):
-        print("Model file not found:", MODEL_PATH)
-        print("Please add the trained model files to the models folder.")
-        return
-
+        return False
     if not os.path.exists(FEATURE_COLUMNS_PATH):
-        print("Feature columns file not found:", FEATURE_COLUMNS_PATH)
-        return
-
-    model = joblib.load(MODEL_PATH)
-    feature_columns = joblib.load(FEATURE_COLUMNS_PATH)
-
-    url = input("Enter a URL to check: ").strip()
-
-    if not url:
-        print("Please enter a URL.")
-        return
-
-    try:
-        result = predict_url(url, model, feature_columns)
-        print(result)
-        print("Note: This prediction is not a guarantee of website safety.")
-    except Exception as error:
-        print("Could not predict this URL:", error)
-
-
-if __name__ == "__main__":
-    main()
+        return False
+    _model = joblib.load(MODEL_PATH)
+    _feature_columns = joblib.load(FEATURE_COLUMNS_PATH)
+    return True
+def predict_url(url):
+    if not _load_model():
+        raise FileNotFoundError(
+            "Trained model files are missing from the models folder."
+        )
+    features = extract_features(url)
+    input_df = pd.DataFrame(
+        [[features[col] for col in _feature_columns]],
+        columns=_feature_columns,
+    )
+    prediction = int(_model.predict(input_df)[0])
+    probabilities = _model.predict_proba(input_df)[0]
+    return {
+        "prediction": "phishing" if prediction == 1 else "legitimate",
+        "confidence": float(probabilities[prediction]),
+    }
