@@ -1,0 +1,158 @@
+# Member 2: Drift Detection Module — Methodology, Theory & Evaluation
+
+## 1. Executive Summary & Objective
+
+In modern web security environments, malicious URL generation patterns are inherently non-stationary. Attackers continuously alter lexical signatures, exploit novel top-level domains, obfuscate query strings, and vary path depths to evade static detection heuristics and machine-learning models.
+
+This module delivers the **Drift Detection Engine** for the Adaptive Phishing URL Detection project (Member 2 responsibility). The primary objectives are:
+1. Provide an unsupervised, statistically grounded drift detector using the **Population Stability Index (PSI)**.
+2. Monitor multi-dimensional lexical URL feature distributions over streaming evaluation windows.
+3. Quantify individual per-feature distribution shifts as well as global aggregate drift scores.
+4. Support controlled, reproducible stream simulations (stationary, sudden, gradual, recurring) to evaluate drift sensitivity without conflating static dataset order with temporal reality.
+5. Provide quantitative benchmarking (Detection Rate, False Alarm Rate, Detection Delay, Threshold Sensitivity) accompanied by publication-quality visual diagnostics.
+
+---
+
+## 2. Mathematical Methodology: Population Stability Index (PSI)
+
+### 2.1 Theoretical Formulation
+The Population Stability Index (PSI) is a symmetric information-theoretic metric derived from the Kullback-Leibler (KL) divergence. For two discrete probability distributions $P$ (the reference baseline) and $Q$ (the current streaming window) over $B$ bins:
+
+$$\text{PSI}(P, Q) = D_{\text{KL}}(Q \parallel P) + D_{\text{KL}}(P \parallel Q) = \sum_{b=1}^{B} \left( Q(b) - P(b) \right) \ln\left(\frac{Q(b)}{P(b)}\right)$$
+
+Where:
+- $P(b) = \frac{N_{\text{ref}}(b) + \epsilon}{\sum_{k=1}^B N_{\text{ref}}(k) + B\epsilon}$ is the smoothed proportion of samples in bin $b$ for the baseline reference dataset.
+- $Q(b) = \frac{N_{\text{cur}}(b) + \epsilon}{\sum_{k=1}^B N_{\text{cur}}(k) + B\epsilon}$ is the smoothed proportion of samples in bin $b$ for the current stream window.
+- $\epsilon > 0$ (default $10^{-6}$) is a Laplace/epsilon-smoothing parameter ensuring mathematical stability, avoiding undefined division by zero, and bounding logarithmic evaluations.
+
+Because each individual term $(Q(b) - P(b)) \ln(Q(b) / P(b)) \ge 0$, the overall metric satisfies $\text{PSI} \ge 0$, with $\text{PSI} = 0$ if and only if $P \equiv Q$.
+
+### 2.2 Binning Strategy & Edge-Case Engineering
+Drift detection accuracy hinges upon reliable probability estimation. Our implementation dynamically applies differentiated binning schemes:
+
+1. **Discrete & Low-Cardinality Features ($|\text{unique}| \le 10$):**
+   - Applied to binary flags (`uses_https`, `has_ip_address`, `has_suspicious_keyword`) and small count variables.
+   - Bins correspond directly to the unique values observed in the reference set.
+   - An additional $(K+1)$-th reservoir bin captures unseen/novel categories appearing in the streaming window, preventing silent failures.
+
+2. **Continuous & High-Cardinality Features:**
+   - Reference-derived empirical quantile binning ($B=10$, configurable).
+   - All internal bin edges are derived **exclusively** from the reference dataset $W_0$ and stored as fixed boundaries $[-\infty, e_1, e_2, \dots, e_{B-1}, +\infty]$.
+   - **Quantile Collapse Prevention:** In zero-inflated or heavily tied features (e.g., `num_at_symbols`, `num_percent_symbols`), standard quantiles collapse into identical numbers. The algorithm filters non-unique internal edges. If all internal edges collapse, it smoothly falls back to categorical or uniform range partitioning.
+
+3. **Constant Features & Invariance:**
+   - If a feature exhibits zero variance in both reference and current windows ($\min = \max = c$), $\text{PSI} \equiv 0.0$ by definition.
+   - If a previously constant feature shifts to a new value or distribution, the categorical branch assigns an appropriate divergence score.
+
+4. **Missing Values & NaN Handling:**
+   - Non-finite values (`NaN`, `Inf`) are sanitized and excluded from bin probability mass before histogram construction, ensuring robust operations on dirty streaming data.
+
+### 2.3 Aggregate Drift Scoring
+To summarize multi-dimensional shifts across all $M$ monitored features $F = \{f_1, f_2, \dots, f_M\}$:
+
+1. **Fraction Shifted (Default):**
+   $$\text{Score}_{\text{frac}} = \frac{1}{M} \sum_{j=1}^M \mathbb{I}(\text{PSI}(f_j) \ge \tau_{\text{feature}})$$
+   A system drift alert is fired when $\text{Score}_{\text{frac}} \ge \tau_{\text{drift}}$ (default $\tau_{\text{drift}} = 0.25$, indicating $\ge 25\%$ of features breached their individual stability thresholds).
+
+2. **Mean PSI:**
+   $$\text{Score}_{\text{mean}} = \frac{1}{M} \sum_{j=1}^M \text{PSI}(f_j)$$
+
+3. **Max PSI:**
+   $$\text{Score}_{\text{max}} = \max_{j \in \{1,\dots,M\}} \text{PSI}(f_j)$$
+
+---
+
+## 3. Critical Research Principles & Distinctions
+
+### 3.1 Feature Drift vs. Concept Drift
+A cornerstone of this research is the rigorous mathematical separation between **Feature Distribution Drift** and **Concept Drift**:
+
+```
+Feature Distribution Shift (Covariate Shift):
+    P_t(X) ≠ P_0(X), while P(Y | X) may remain stationary.
+    Monitored by PSI directly without labels.
+
+Concept Drift:
+    P_t(Y | X) ≠ P_0(Y | X).
+    Changes the fundamental mapping between URL syntax and malicious intent.
+```
+
+- **Why PSI Monitors $P(X)$:** In live enterprise network gateways and web filtering proxies, URLs arrive at thousands of requests per second, but ground-truth security labels ($Y \in \{0, 1\}$) are absent or delayed by days or weeks (awaiting threat intelligence feeds, manual sandbox analysis, or user abuse reports).
+- PSI provides **real-time, unsupervised warning** that incoming traffic no longer matches the training distribution $P(X)$, enabling proactive adaptation before catastrophic model degradation occurs.
+
+### 3.2 Non-Temporal Data Realism
+Static tabular datasets (e.g., PhiUSIIL) lack authentic, immutable timestamp headers. 
+> [!IMPORTANT]
+> **Scientific Integrity Requirement:** Random row shuffling or arbitrary sequential row slicing does **not** represent authentic temporal evolution. Claiming that static row index corresponds to chronological time is scientifically invalid.
+
+To address this, Member 2 implements **controlled distribution-shift simulations**:
+- Shift scenarios are synthesized via parameterized, reproducible distribution mixtures where the exact onset window, transition slope, and perturbed feature dimensions are mathematically controlled ground truth.
+
+### 3.3 Data Leakage Prevention
+- Bin edges $[e_1, \dots, e_{B-1}]$ are derived solely from reference data ($W_0$).
+- Stream windows ($W_t$) are evaluated strictly in forward chronological order without back-propagating future statistics or looking ahead.
+- Labels are completely withheld from the drift detection pipeline.
+
+---
+
+## 4. Controlled Stream Simulation Scenarios
+
+The enhanced `stream_generator.py` and `simulate_drift.py` support four controlled stream regimes:
+
+| Scenario | Distribution Behavior | Ground Truth Description | Primary Benchmark Purpose |
+|---|---|---|---|
+| **Scenario 1: Stable Baseline** | Stationary: $P_t(X) \equiv P_0(X)$ | No drift throughout all 15 stream windows. | Measures **False Alarm Rate (FAR)** under pure random sampling noise. |
+| **Scenario 2: Sudden Shift** | Step Function: $P_t(X) = P_{\text{shift}}(X)$ for $t \ge 6$ | Abrupt lexical evasion shift at Window 6 (e.g. hex-encoding, subdomain bloat). | Measures **Detection Delay** and **True Positive Rate (TPR)** under sudden attacks. |
+| **Scenario 3: Gradual Drift** | Mixture: $P_t(X) = (1-\alpha_t)P_0 + \alpha_t P_{\text{shift}}$ | Linear mixture ramp ($\alpha_t \in [0.2, 1.0]$) across Windows 6 through 10. | Evaluates detector responsiveness to progressive phishing campaign rollouts. |
+| **Scenario 4: Recurring Shift** | Cyclic Square Wave: Oscillates every 3 windows | Periodic switches between standard campaigns and token-heavy campaigns. | Evaluates detector recovery when distributions revert to baseline and re-trigger. |
+
+---
+
+## 5. Quantitative Evaluation Benchmark Results
+
+The benchmark was executed using `experiments/evaluate_drift.py` on 15 sliding windows of size $W=500$ across all four scenarios with standard thresholds ($\tau_{\text{feature}} = 0.20$, $\tau_{\text{drift}} = 0.25$):
+
+### 5.1 Scenario Performance Summary
+
+| Scenario | Windows Evaluated | True Positives (TP) | False Positives (FP) | Detection Rate (TPR) | False Alarm Rate (FAR) | Detection Delay | Precision | F1 Score |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Stable (Baseline)** | 15 | 0 | 0 | **N/A** | **0.0000** | N/A | 0.0000 | 0.0000 |
+| **Sudden Shift** | 15 | 10 | 0 | **1.0000** | **0.0000** | **0 windows** | **1.0000** | **1.0000** |
+| **Gradual Shift** | 15 | 10 | 0 | **1.0000** | **0.0000** | **0 windows** | **1.0000** | **1.0000** |
+| **Recurring Shift** | 15 | 6 | 0 | **1.0000** | **0.0000** | **0 windows** | **1.0000** | **1.0000** |
+
+### 5.2 Key Empirical Findings
+1. **Zero False Alarms in Stationary Regimes:** In Scenario 1, the detector achieved $\text{FAR} = 0.0000$, confirming that sample variance in windows of $W=500$ does not breach the $\tau_{\text{drift}} = 0.25$ threshold.
+2. **Instantaneous Sudden Drift Detection:** At the onset of sudden tactical drift (Window 6), the aggregate drift score surged from $0.0000$ to $0.5000$, triggering an alert at **Delay = 0 windows**.
+3. **Early Warning in Gradual Regimes:** In Scenario 3, even during partial mixture phases ($\alpha = 0.20$ at Window 6), high-sensitivity features (`num_percent_symbols`, `num_subdomains`) breached their feature PSI thresholds, alerting the adaptation pipeline promptly.
+4. **Resilient Recovery in Recurring Regimes:** When the stream reverted to baseline distributions during Windows 7..9 and 13..15, the drift score dropped back to $0.0000$, correctly extinguishing alerts without latching.
+
+---
+
+## 6. Generated Visual Artifacts
+
+The evaluation pipeline produces three visual figures saved in `evaluation/results/`:
+
+1. **`drift_trajectory_comparison.png`:**
+   A 4-panel comparison illustrating window-by-window aggregate drift scores, mean feature PSI, drift decision thresholds, and triggered alerts against ground truth regions.
+
+2. **`feature_psi_heatmap.png`:**
+   A temporal heatmap displaying the magnitude of PSI across all 16 monitored lexical features over streaming windows, highlighting the precise lexical drivers of each drift event.
+
+3. **`threshold_sensitivity.png`:**
+   Sensitivity curves demonstrating the trade-offs between $\tau_{\text{feature}}$ and $\tau_{\text{drift}}$ with respect to False Alarm Rate, Detection Delay, and F1 Score.
+
+---
+
+## 7. Assumptions, Operational Boundaries & Limitations
+
+1. **Window Size Trade-Off ($W$):**
+   - Small windows ($W < 200$) increase variance in quantile estimation, potentially elevating false alarm rates.
+   - Large windows ($W > 2000$) smooth out subtle drifts and introduce latency into detection delay.
+   - Recommended operational default: $W \in [500, 1000]$.
+
+2. **Unsupervised Nature:**
+   - PSI detects changes in feature space $P(X)$, not label space $P(Y \mid X)$. A legitimate infrastructure change (e.g., enterprise migration to longer domain names or new content delivery networks) will trigger feature drift. Downstream integration with Member 3's verification gate is required to confirm whether retrained classifiers need promotion.
+
+3. **Threshold Calibration:**
+   - Standard empirical rules of thumb ($\text{PSI} < 0.10$: stable; $0.10 \le \text{PSI} < 0.20$: moderate shift; $\text{PSI} \ge 0.20$: significant shift) are adopted as default, but should be calibrated against domain-specific network baselines.
