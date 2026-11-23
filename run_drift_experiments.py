@@ -2,9 +2,10 @@
 Unified Execution Script for Member 2 (Drift Detection Module).
 
 Executes:
-1. Automated unit test suite (pytest)
+1. Automated unit test suite (pytest - 44 tests)
 2. Controlled drift simulation experiments (4 scenarios)
 3. Quantitative evaluation benchmarks and visualization generation
+4. PhiUSIIL real-dataset drift validation workflow
 """
 
 import subprocess
@@ -21,14 +22,12 @@ def main():
     print("=" * 75)
 
     # 1. Run unit tests
-    print("\n[Step 1/3] Executing automated unit test suite...")
+    print("\n[Step 1/4] Executing automated unit test suite...")
     cmd_pytest = [
         python_bin,
         "-m",
         "pytest",
-        "tests/test_drift_detector.py",
-        "tests/test_stream_generator.py",
-        "tests/test_drift_evaluation.py",
+        "tests/",
         "-v",
     ]
     test_res = subprocess.run(cmd_pytest, cwd=repo_root)
@@ -38,7 +37,7 @@ def main():
     print("[+] All unit tests passed successfully.")
 
     # 2. Run simulations
-    print("\n[Step 2/3] Executing controlled distribution shift simulations...")
+    print("\n[Step 2/4] Executing controlled distribution shift simulations...")
     cmd_sim = [
         python_bin,
         "experiments/simulate_drift.py",
@@ -54,7 +53,7 @@ def main():
     print("[+] Drift simulations generated.")
 
     # 3. Run evaluation & visualizations
-    print("\n[Step 3/3] Executing evaluation benchmarks & chart generation...")
+    print("\n[Step 3/4] Executing evaluation benchmarks & chart generation...")
     cmd_eval = [
         python_bin,
         "experiments/evaluate_drift.py",
@@ -65,7 +64,19 @@ def main():
         sys.exit(eval_res.returncode)
     print("[+] Evaluation benchmarks and charts generated.")
 
-    # 4. Summary of artifacts
+    # 4. Run PhiUSIIL validation workflow
+    print("\n[Step 4/4] Executing PhiUSIIL dataset validation workflow...")
+    cmd_phiusiil = [
+        python_bin,
+        "experiments/validate_phiusiil_drift.py",
+    ]
+    phi_res = subprocess.run(cmd_phiusiil, cwd=repo_root)
+    if phi_res.returncode != 0:
+        print("[!] PhiUSIIL validation script failed.")
+        sys.exit(phi_res.returncode)
+    print("[+] PhiUSIIL validation checked.")
+
+    # 5. Summary of artifacts
     print("\n" + "=" * 75)
     print("MEMBER 2 ARTIFACT VERIFICATION SUMMARY")
     print("=" * 75)
@@ -78,6 +89,7 @@ def main():
         "drift_trajectory_comparison.png",
         "feature_psi_heatmap.png",
         "threshold_sensitivity.png",
+        "phiusiil_validation_status.json",
     ]
     for fname in expected_files:
         fpath = results_dir / fname

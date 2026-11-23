@@ -1,4 +1,4 @@
-﻿# Adaptive Phishing URL Detection Under Concept Drift Using Drift-Triggered Online Learning and Adversarial Replay
+# Adaptive Phishing URL Detection Under Concept Drift Using Drift-Triggered Online Learning and Adversarial Replay
 
 [![Python 3.13](https://img.shields.io/badge/python-3.13-blue.svg)](https://www.python.org/downloads/release/python-3130/)
 [![Framework: FastAPI](https://img.shields.io/badge/Framework-FastAPI-teal.svg)](https://fastapi.tiangolo.com/)
@@ -19,8 +19,8 @@ Traditional machine-learning-based phishing URL detectors are trained on histori
 
 This repository implements an **adaptive phishing URL detection framework** that:
 1. Classifies streaming URLs as **Likely Legitimate**, **Likely Phishing**, or **Uncertain / Verification Required**.
-2. Monitors incoming feature distributions in sliding windows using the **Population Stability Index (PSI)**.
-3. Automatically triggers **selective retraining** when statistically significant drift occurs ($\text{PSI} \ge 0.25$).
+2. Monitors incoming feature distributions in sliding windows ($W=500$) using the **Population Stability Index (PSI)** with explicit missing-value tracking.
+3. Automatically triggers **selective retraining** when statistically significant aggregate drift occurs (aggregate score $\ge 0.25$, evaluated over features with individual threshold $\tau_{\text{feature}} = 0.20$).
 4. Maintains a **stratified replay buffer** of historical hard samples to prevent catastrophic forgetting.
 5. Employs an **adversarial URL mutation engine** to proactively bolster classifier resilience against evasive attack patterns.
 6. Enforces a **shadow model promotion gate** to guarantee zero-regression hot-swapping in production.
@@ -40,7 +40,7 @@ flowchart TD
     Decision -->|"Verdict + Confidence"| Client
     
     FE --> Drift["PSI Drift Detector (W=500)"]
-    Drift -->|"PSI >= 0.25 (Drift Alert)"| Adapt["Adaptation Controller"]
+    Drift -->|"Aggregate Drift >= 0.25"| Adapt["Adaptation Controller"]
     
     Adapt --> VerificationGate["Ground-Truth Verification Gate"]
     Adapt --> AdvGen["Adversarial URL Mutator"]
@@ -51,6 +51,22 @@ flowchart TD
     Retrainer -->|"Shadow Model Candidate"| Gate["Promotion Gate (Validation)"]
     Gate -->|"Pass (Zero Regression)"| Inference
 ```
+
+### 2.1 Drift Detection Thresholds & Aggregation Mechanics (Member 2)
+
+The drift detection module distinguishes between individual feature stability and aggregate system drift:
+
+- **Individual Feature Threshold ($\tau_{\text{feature}} = 0.20$):**
+  A feature is declared shifted if its individual PSI score satisfies $\text{PSI}(f_j) \ge 0.20$.
+- **Aggregate Drift-Score Threshold ($\tau_{\text{drift}} = 0.25$):**
+  Determines whether a system retraining alert is emitted to the adaptation controller.
+- **Supported Aggregation Methods:**
+  - `fraction_shifted` (default): $\text{Score} = \frac{N_{\text{shifted}}}{M}$. Triggers an alert when $\ge 25\%$ of monitored lexical features exhibit significant individual drift.
+  - `mean`: $\text{Score} = \frac{1}{M} \sum_{j=1}^M \text{PSI}(f_j)$. Triggers when the arithmetic mean of all feature PSI scores reaches $\ge 0.25$.
+  - `max`: $\text{Score} = \max_{j} \text{PSI}(f_j)$. Triggers if any single monitored feature reaches $\ge 0.25$.
+
+> [!NOTE]
+> **Threshold Calibration:** The values $\tau_{\text{feature}} = 0.20$ and $\tau_{\text{drift}} = 0.25$ are configurable experimental defaults derived from empirical risk and stream mining heuristics. They are **not** universally optimal constants and should be calibrated against baseline traffic in specific operational environments. Detailed theory and mathematical derivations are available in [`docs/member2_drift_detection.md`](docs/member2_drift_detection.md).
 
 ---
 
@@ -81,23 +97,31 @@ adaptive-phishing-detection/
 │   ├── processed/               # Domain-split feature matrices
 │   └── streams/                 # Synthetic stream partitions (reference, stable, shifted)
 ├── docs/                        # Formal documentation & deliverables
+│   ├── member2_drift_detection.md # Comprehensive drift methodology, PSI theory & limits
 │   └── SE_CCA_Project_Report.md # Full Software Engineering CCA Team Deliverable
 ├── drift/                       # WP2: Stream simulation & drift detection
 │   ├── drift_detector.py        # Population Stability Index (PSI) computation engine
 │   └── stream_generator.py      # Evolving stream generator with controlled distribution shifts
 ├── evaluation/                  # WP5: Benchmark evaluation & logging
 │   ├── logs/                    # Audit logs of drift alerts and retraining events
-│   ├── results/                 # Comparative experiment outputs (E1-E5)
-│   └── metrics.py               # Classification, drift delay, and recovery metrics
+│   ├── results/                 # Comparative experiment outputs and visual figures
+│   └── metrics.py               # Classification, episode-aware drift delay, and recovery metrics
+├── experiments/                 # Controlled drift experiment scripts
+│   ├── simulate_drift.py        # Controlled stream drift simulation scenarios
+│   ├── evaluate_drift.py        # Drift evaluation benchmarks & visualization generator
+│   └── validate_phiusiil_drift.py # Real-dataset PhiUSIIL drift validation workflow
 ├── features/                    # WP1: Feature extraction
 │   └── feature_extractor.py     # Pure URL lexical and structural feature parser
 ├── models/                      # WP1: Model training & scoring
 │   ├── train.py                 # Baseline XGBoost training script
 │   └── predict.py               # Standardized scoring interface
 ├── tests/                       # Automated test suite (pytest)
-│   ├── test_drift_detector.py   # Unit tests for PSI computation
+│   ├── test_drift_detector.py   # Unit tests for PSI computation & missing buckets
+│   ├── test_drift_evaluation.py # Unit tests for multi-episode delay & metrics
+│   ├── test_phiusiil_validation.py # Unit tests for PhiUSIIL dataset validation
 │   ├── test_pipeline.py         # End-to-end integration tests
-│   └── test_stream_generator.py # Stream partitioning unit tests
+│   └── test_stream_generator.py # Stream partitioning & drift mode unit tests
+├── run_drift_experiments.py     # Member 2 unified verification & reproduction runner
 ├── config.yaml                  # Global configuration parameters
 ├── requirements.txt             # Frozen dependencies
 └── README.md                    # Project overview & documentation
@@ -135,7 +159,7 @@ pytest tests/ -v
 
 ### Running Drift Detection Simulations & Evaluation (Member 2)
 ```bash
-# 1. Run all Member 2 automated unit tests (28 tests)
+# 1. Run all Member 2 automated unit tests (44 tests)
 pytest tests/ -v
 
 # 2. Run controlled stream simulations (stable, sudden, gradual, recurring)
@@ -144,7 +168,10 @@ python experiments/simulate_drift.py --scenario all
 # 3. Run full drift evaluation benchmark and generate visual plots
 python experiments/evaluate_drift.py
 
-# 4. Or run the entire end-to-end Member 2 verification pipeline in one command
+# 4. Run real-dataset PhiUSIIL validation workflow (configurable path)
+python experiments/validate_phiusiil_drift.py --data-path data/raw/PhiUSIIL_Phishing_URL_Dataset.csv
+
+# 5. Or run the entire end-to-end Member 2 verification pipeline in one command
 python run_drift_experiments.py
 ```
 
