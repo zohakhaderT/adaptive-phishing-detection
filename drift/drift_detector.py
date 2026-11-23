@@ -1,4 +1,12 @@
+"""
+Population Stability Index (PSI) Drift Detection Module.
 
+Calculates individual feature PSI scores, identifies shifted features,
+computes aggregate drift scores, and determines whether retraining or
+adaptation should be triggered.
+"""
+
+from typing import Any
 import numpy as np
 import pandas as pd
 
@@ -24,15 +32,32 @@ FEATURE_COLUMNS = [
 
 
 def _feature_psi(
-    reference: pd.Series,
-    current: pd.Series,
+    reference: pd.Series | np.ndarray,
+    current: pd.Series | np.ndarray,
     bins: int = 10,
     epsilon: float = 1e-6,
 ) -> float:
-    """Calculate PSI for one feature using reference-defined bins."""
+    """
+    Calculate Population Stability Index (PSI) for one feature.
 
-    ref = pd.to_numeric(reference, errors="coerce").to_numpy(dtype=float)
-    cur = pd.to_numeric(current, errors="coerce").to_numpy(dtype=float)
+    Parameters
+    ----------
+    reference : pd.Series or np.ndarray
+        Baseline feature distribution values.
+    current : pd.Series or np.ndarray
+        Current window feature distribution values.
+    bins : int, default=10
+        Number of quantile bins derived from reference data.
+    epsilon : float, default=1e-6
+        Smoothing constant to prevent division by zero and log(0).
+
+    Returns
+    -------
+    float
+        Calculated non-negative PSI score.
+    """
+    ref = pd.to_numeric(pd.Series(reference), errors="coerce").to_numpy(dtype=float)
+    cur = pd.to_numeric(pd.Series(current), errors="coerce").to_numpy(dtype=float)
 
     ref = ref[np.isfinite(ref)]
     cur = cur[np.isfinite(cur)]
@@ -41,9 +66,13 @@ def _feature_psi(
         raise ValueError("Each feature needs at least one valid value.")
 
     unique_ref = np.unique(ref)
+    unique_cur = np.unique(cur)
 
-    # Treat low-cardinality features as categories.
-    # This preserves the distribution of binary features.
+    # Constant feature check: if both reference and current have the identical single value
+    if len(unique_ref) == 1 and len(unique_cur) == 1 and unique_ref[0] == unique_cur[0]:
+        return 0.0
+
+    # Low-cardinality features (e.g. binary indicators or small discrete counts)
     if len(unique_ref) <= 10:
         categories = unique_ref
 
@@ -56,23 +85,40 @@ def _feature_psi(
             np.sum(~np.isin(cur, categories)),
         )
     else:
-        # For higher-cardinality features, derive quantile
-        # boundaries from the reference dataset only.
+        # Higher-cardinality features: derive quantile boundaries from reference data
         n_quantiles = min(bins, len(unique_ref))
-        quantiles = np.quantile(
-            ref, np.linspace(0, 1, n_quantiles + 1)
-        )
+        quantiles = np.quantile(ref, np.linspace(0, 1, n_quantiles + 1))
 
         internal_edges = np.unique(quantiles[1:-1])
         internal_edges = internal_edges[
-            (internal_edges > ref.min())
-            & (internal_edges < ref.max())
+            (internal_edges > ref.min()) & (internal_edges < ref.max())
         ]
 
-        edges = np.concatenate(
-            ([-np.inf], internal_edges, [np.inf])
-        )
+        if len(internal_edges) == 0:
+            # Fallback if quantile edges collapsed due to heavily repeated values
+            if ref.min() < ref.max():
+                uniform_edges = np.linspace(ref.min(), ref.max(), n_quantiles + 1)[1:-1]
+                internal_edges = np.unique(uniform_edges)
+            else:
+                categories = unique_ref
+                ref_counts = np.append(
+                    [np.sum(ref == value) for value in categories],
+                    np.sum(~np.isin(ref, categories)),
+                )
+                cur_counts = np.append(
+                    [np.sum(cur == value) for value in categories],
+                    np.sum(~np.isin(cur, categories)),
+                )
+                ref_prop = (ref_counts + epsilon) / (
+                    ref_counts.sum() + epsilon * len(ref_counts)
+                )
+                cur_prop = (cur_counts + epsilon) / (
+                    cur_counts.sum() + epsilon * len(cur_counts)
+                )
+                psi = np.sum((cur_prop - ref_prop) * np.log(cur_prop / ref_prop))
+                return max(0.0, float(psi))
 
+        edges = np.concatenate(([-np.inf], internal_edges, [np.inf]))
         ref_counts, _ = np.histogram(ref, bins=edges)
         cur_counts, _ = np.histogram(cur, bins=edges)
 
@@ -83,11 +129,8 @@ def _feature_psi(
         cur_counts.sum() + epsilon * len(cur_counts)
     )
 
-    psi = np.sum(
-        (cur_prop - ref_prop) * np.log(cur_prop / ref_prop)
-    )
-
-    return float(psi)
+    psi = np.sum((cur_prop - ref_prop) * np.log(cur_prop / ref_prop))
+    return max(0.0, float(psi))
 
 
 def detect_drift(
@@ -96,30 +139,82 @@ def detect_drift(
     window_id: int,
     psi_feature_threshold: float = 0.20,
     drift_score_threshold: float = 0.25,
-) -> dict:
+    features: list[str] | None = None,
+    aggregation_method: str = "fraction_shifted",
+    bins: int = 10,
+    epsilon: float = 1e-6,
+) -> dict[str, Any]:
     """
-    Detect changes in URL feature distributions.
+    Detect changes in URL feature distributions using Population Stability Index (PSI).
 
-    drift_score = fraction of the 16 features whose PSI is
-    at least psi_feature_threshold.
+    Parameters
+    ----------
+    reference_data : pd.DataFrame
+        Baseline reference dataset containing expected feature distributions.
+    current_window : pd.DataFrame
+        Current streaming data window to evaluate for distribution shift.
+    window_id : int
+        Sequential identifier of the current streaming window.
+    psi_feature_threshold : float, default=0.20
+        Per-feature PSI threshold indicating significant feature drift (standard rule of thumb: 0.1-0.2).
+    drift_score_threshold : float, default=0.25
+        Threshold on the aggregate drift score to declare a system drift alert.
+    features : list[str] | None, default=None
+        Custom list of feature columns to monitor. If None, uses FEATURE_COLUMNS.
+    aggregation_method : str, default="fraction_shifted"
+        Method to calculate aggregate drift score: 'fraction_shifted', 'mean', or 'max'.
+    bins : int, default=10
+        Number of quantile bins for continuous features.
+    epsilon : float, default=1e-6
+        Smoothing parameter for PSI calculation.
 
-    Labels, when present, are deliberately excluded.
+    Returns
+    -------
+    dict[str, Any]
+        Dictionary containing:
+        - drift_detected: bool indicating whether drift threshold was breached
+        - window_id: current window identifier
+        - drift_score: aggregate drift score according to aggregation_method
+        - feature_psi: dictionary mapping feature names to their individual PSI scores
+        - shifted_features: list of feature names whose PSI >= psi_feature_threshold
+        - mean_psi: arithmetic mean of PSI scores across all monitored features
+        - max_psi: maximum PSI score observed across monitored features
+        - thresholds: dictionary of configured threshold parameters
+        - aggregation_method: the aggregation strategy used
     """
+    if not isinstance(reference_data, pd.DataFrame) or not isinstance(current_window, pd.DataFrame):
+        raise TypeError("reference_data and current_window must be pandas DataFrames.")
 
-    if not 0 <= drift_score_threshold <= 1:
+    if not 0.0 <= drift_score_threshold <= 1.0:
         raise ValueError("drift_score_threshold must be between 0 and 1.")
 
     if psi_feature_threshold < 0:
         raise ValueError("psi_feature_threshold cannot be negative.")
 
+    valid_aggregations = {"fraction_shifted", "mean", "max"}
+    if aggregation_method not in valid_aggregations:
+        raise ValueError(
+            f"Invalid aggregation_method: '{aggregation_method}'. Choose from {sorted(valid_aggregations)}."
+        )
+
+    if bins < 2:
+        raise ValueError("bins must be an integer >= 2.")
+
+    if epsilon <= 0:
+        raise ValueError("epsilon must be positive.")
+
     if reference_data.empty or current_window.empty:
         raise ValueError("Reference data and current window must not be empty.")
 
+    target_features = list(features) if features is not None else FEATURE_COLUMNS
+    if len(target_features) == 0:
+        raise ValueError("features list must not be empty.")
+
     missing_reference = [
-        col for col in FEATURE_COLUMNS if col not in reference_data.columns
+        col for col in target_features if col not in reference_data.columns
     ]
     missing_current = [
-        col for col in FEATURE_COLUMNS if col not in current_window.columns
+        col for col in target_features if col not in current_window.columns
     ]
 
     if missing_reference:
@@ -132,26 +227,42 @@ def detect_drift(
             f"Current window is missing features: {missing_current}"
         )
 
-    # Explicitly select the shared feature columns in model order.
-    reference_features = reference_data[FEATURE_COLUMNS]
-    current_features = current_window[FEATURE_COLUMNS]
+    feature_psi: dict[str, float] = {}
+    shifted_features: list[str] = []
 
-    shifted_features = 0
-
-    for column in FEATURE_COLUMNS:
+    for column in target_features:
         psi = _feature_psi(
-            reference_features[column],
-            current_features[column],
+            reference_data[column],
+            current_window[column],
+            bins=bins,
+            epsilon=epsilon,
         )
+        feature_psi[column] = round(float(psi), 4)
 
         if psi >= psi_feature_threshold:
-            shifted_features += 1
+            shifted_features.append(column)
 
-    drift_score = shifted_features / len(FEATURE_COLUMNS)
+    if aggregation_method == "fraction_shifted":
+        drift_score = len(shifted_features) / len(target_features)
+    elif aggregation_method == "mean":
+        drift_score = float(np.mean(list(feature_psi.values())))
+    elif aggregation_method == "max":
+        drift_score = float(np.max(list(feature_psi.values())))
 
-    # Keep the required event fields compatible with Person 3.
+    mean_psi = float(np.mean(list(feature_psi.values())))
+    max_psi = float(np.max(list(feature_psi.values())))
+
     return {
-        "drift_detected": drift_score >= drift_score_threshold,
+        "drift_detected": bool(drift_score >= drift_score_threshold),
         "window_id": int(window_id),
-        "drift_score": round(drift_score, 4),
+        "drift_score": round(float(drift_score), 4),
+        "feature_psi": feature_psi,
+        "shifted_features": shifted_features,
+        "mean_psi": round(mean_psi, 4),
+        "max_psi": round(max_psi, 4),
+        "thresholds": {
+            "psi_feature_threshold": float(psi_feature_threshold),
+            "drift_score_threshold": float(drift_score_threshold),
+        },
+        "aggregation_method": aggregation_method,
     }
