@@ -105,7 +105,7 @@ adaptive-phishing-detection/
 ├── evaluation/                  # WP5: Benchmark evaluation & logging
 │   ├── logs/                    # Audit logs of drift alerts and retraining events
 │   ├── results/                 # Comparative experiment outputs and visual figures
-│   └── metrics.py               # Classification, episode-aware drift delay, and recovery metrics
+│   └── metrics.py               # Classification, episode-aware drift delay, and performance metrics
 ├── experiments/                 # Controlled drift experiment scripts
 │   ├── simulate_drift.py        # Controlled stream drift simulation scenarios
 │   ├── evaluate_drift.py        # Drift evaluation benchmarks & visualization generator

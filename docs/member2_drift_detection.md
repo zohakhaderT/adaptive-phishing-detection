@@ -129,7 +129,7 @@ The enhanced `stream_generator.py` and `simulate_drift.py` support four controll
 | **Scenario 1: Stable Baseline** | Stationary: $P_t(X) \equiv P_0(X)$ | No drift throughout all 15 stream windows. | Measures **False Alarm Rate (FAR)** under pure random sampling noise. |
 | **Scenario 2: Sudden Shift** | Step Function: $P_t(X) = P_{\text{shift}}(X)$ for $t \ge 6$ | Abrupt lexical evasion shift at Window 6 (e.g. hex-encoding, subdomain bloat). | Measures **Detection Delay** and **True Positive Rate (TPR)** under sudden attacks. |
 | **Scenario 3: Gradual Drift** | Mixture: $P_t(X) = (1-\alpha_t)P_0 + \alpha_t P_{\text{shift}}$ | Linear mixture ramp ($\alpha_t \in [0.2, 1.0]$) across Windows 6 through 10. | Evaluates detector responsiveness to progressive phishing campaign rollouts. |
-| **Scenario 4: Recurring Shift** | Cyclic Square Wave: Oscillates every 3 windows | Periodic switches between standard campaigns and token-heavy campaigns. | Evaluates detector recovery when distributions revert to baseline and re-trigger. |
+| **Scenario 4: Recurring Shift** | Cyclic Square Wave: Oscillates every 3 windows | Periodic switches between standard campaigns and token-heavy campaigns. | Evaluates detector change-point behavior when distributions revert to baseline and re-trigger. |
 
 ---
 
