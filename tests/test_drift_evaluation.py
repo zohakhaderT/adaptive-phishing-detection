@@ -92,3 +92,95 @@ def test_sweep_threshold_sensitivity():
         assert "detection_rate" in item
         assert "false_alarm_rate" in item
         assert "f1_score" in item
+
+
+def test_recurring_episodes_detection_delays():
+    """Verify separate detection delay calculation across multiple recurring drift episodes."""
+    records = [
+        {"window_id": 1, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.0, "feature_psi": {}},
+        {"window_id": 2, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.0, "feature_psi": {}},
+        # Episode 1: Windows 3-5 (alert immediately at onset W=3 -> delay 0)
+        {"window_id": 3, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.4, "feature_psi": {}},
+        {"window_id": 4, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.4, "feature_psi": {}},
+        {"window_id": 5, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.1, "feature_psi": {}},
+        # Stable interval: Windows 6-7
+        {"window_id": 6, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.0, "feature_psi": {}},
+        {"window_id": 7, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.0, "feature_psi": {}},
+        # Episode 2: Windows 8-10 (alert delayed to W=9 -> delay = 9 - 8 = 1)
+        {"window_id": 8, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.1, "feature_psi": {}},
+        {"window_id": 9, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.4, "feature_psi": {}},
+        {"window_id": 10, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.1, "feature_psi": {}},
+    ]
+
+    metrics = calculate_drift_metrics(records)
+
+    assert len(metrics["episodes"]) == 2
+    assert metrics["episodes"][0]["detection_delay"] == 0
+    assert metrics["episodes"][1]["detection_delay"] == 1
+    assert metrics["episode_delays"] == [0, 1]
+    assert metrics["mean_detection_delay"] == 0.5
+    assert len(metrics["missed_episodes"]) == 0
+
+
+def test_recurring_episode_with_no_detection():
+    """Verify tracking of missed recurring drift episodes."""
+    records = [
+        # Episode 1: Windows 1-2 (detected at W=1 -> delay 0)
+        {"window_id": 1, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.4, "feature_psi": {}},
+        {"window_id": 2, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.1, "feature_psi": {}},
+        # Stable interval: Windows 3-4
+        {"window_id": 3, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.0, "feature_psi": {}},
+        {"window_id": 4, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.0, "feature_psi": {}},
+        # Episode 2: Windows 5-6 (completely missed -> no alerts)
+        {"window_id": 5, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.1, "feature_psi": {}},
+        {"window_id": 6, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.1, "feature_psi": {}},
+    ]
+
+    metrics = calculate_drift_metrics(records)
+
+    assert len(metrics["episodes"]) == 2
+    assert metrics["episodes"][0]["detected"] is True
+    assert metrics["episodes"][1]["detected"] is False
+    assert len(metrics["missed_episodes"]) == 1
+    assert metrics["missed_episodes"][0]["episode_id"] == 2
+    assert metrics["episode_delays"] == [0]
+
+
+def test_alert_before_drift_onset_not_counted_as_detection():
+    """Verify that an alert occurring in a stable window prior to onset is not treated as a zero-delay detection."""
+    records = [
+        # Stable: Window 1 has a false alarm
+        {"window_id": 1, "ground_truth_status": "stable", "drift_detected": True, "drift_score": 0.35, "feature_psi": {}},
+        {"window_id": 2, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.05, "feature_psi": {}},
+        # Drift Episode starts at Window 3; actual detection fires at Window 4
+        {"window_id": 3, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.15, "feature_psi": {}},
+        {"window_id": 4, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.40, "feature_psi": {}},
+    ]
+
+    metrics = calculate_drift_metrics(records)
+
+    # Window 1 is recorded as a False Positive
+    assert metrics["false_positives"] == 1
+    # Episode 1 onset is W=3, first alert inside episode is W=4 -> delay is 1 (not 0)
+    assert metrics["episodes"][0]["detection_delay"] == 1
+    assert metrics["detection_delay"] == 1
+
+
+def test_multiple_alerts_within_one_drift_episode():
+    """Verify that multiple alerts within an episode do not count as multiple episode detections."""
+    records = [
+        {"window_id": 1, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.0, "feature_psi": {}},
+        # Episode starts at W=2; alerts fire at W=3, W=4, W=5
+        {"window_id": 2, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.1, "feature_psi": {}},
+        {"window_id": 3, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.4, "feature_psi": {}},
+        {"window_id": 4, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.4, "feature_psi": {}},
+        {"window_id": 5, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.5, "feature_psi": {}},
+    ]
+
+    metrics = calculate_drift_metrics(records)
+
+    assert len(metrics["episodes"]) == 1
+    assert metrics["episodes"][0]["total_alerts"] == 3
+    # Delay is determined by first alert: 3 - 2 = 1
+    assert metrics["episodes"][0]["detection_delay"] == 1
+    assert metrics["episode_delays"] == [1]

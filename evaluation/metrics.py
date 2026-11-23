@@ -5,9 +5,20 @@ Provides quantitative performance metrics for feature drift detectors:
 - Detection Rate (True Positive Rate / Recall)
 - False Alarm Rate (False Positive Rate)
 - Detection Delay (Latency in stream windows from drift onset to first alert)
+- Multi-episode recurring drift delay tracking and missed episode reporting
 - Precision & F1 Score for drift alert events
 - Per-feature PSI trajectory summary
 - Parameter sensitivity grid sweep
+
+Definition of Detection Delay:
+------------------------------
+Detection delay is defined as the number of streaming windows elapsed between
+the ground-truth onset window of a drift episode (W_onset) and the first drift alert
+triggered within that episode:
+    Detection Delay = W_first_alert - W_onset  (where W_first_alert >= W_onset)
+Alerts occurring prior to the onset of an episode (W_alert < W_onset) represent
+false alarms occurring in stable windows; they are recorded as false positives
+and do not satisfy detection for the upcoming episode.
 """
 
 from typing import Any
@@ -18,9 +29,11 @@ import pandas as pd
 def calculate_drift_metrics(
     window_records: list[dict[str, Any]],
     drift_start_window: int | None = None,
+    drift_episodes: list[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     """
-    Calculate quantitative evaluation metrics for a stream drift detection run.
+    Calculate quantitative evaluation metrics for a stream drift detection run,
+    supporting multi-episode recurring drift and episode-aware delay tracking.
 
     Parameters
     ----------
@@ -33,11 +46,14 @@ def calculate_drift_metrics(
         - feature_psi: dict[str, float]
     drift_start_window : int | None, default=None
         Window ID where distribution shift begins. If None, inferred from records.
+    drift_episodes : list[tuple[int, int]] | None, default=None
+        Explicit list of (start_window, end_window) tuples for each drift episode.
+        If None, contiguous episodes are inferred automatically from ground_truth_status.
 
     Returns
     -------
     dict[str, Any]
-        Performance metrics dictionary.
+        Performance metrics dictionary including per-episode delay tracking.
     """
     if not window_records:
         raise ValueError("window_records must not be empty.")
@@ -47,25 +63,52 @@ def calculate_drift_metrics(
     tn = 0
     fn = 0
 
-    first_alert_window: int | None = None
     all_feature_psi: dict[str, list[float]] = {}
     drift_scores_stable: list[float] = []
     drift_scores_drifted: list[float] = []
 
-    # Infer drift_start_window if not passed explicitly
-    if drift_start_window is None:
-        for r in window_records:
-            if r.get("ground_truth_status") in {"drifted", "transitioning"}:
-                drift_start_window = r["window_id"]
-                break
+    # 1. Identify distinct contiguous drift episodes
+    episodes_raw: list[tuple[int, int]] = []
+    if drift_episodes is not None:
+        episodes_raw = list(drift_episodes)
+    else:
+        in_drift = False
+        start_w = None
+        prev_w = None
 
+        for r in window_records:
+            w_id = r["window_id"]
+            status = r.get("ground_truth_status", "stable")
+            is_drifted = status in {"drifted", "transitioning"}
+
+            if is_drifted and not in_drift:
+                in_drift = True
+                start_w = w_id
+            elif not is_drifted and in_drift:
+                in_drift = False
+                episodes_raw.append((start_w, prev_w))
+            prev_w = w_id
+
+        if in_drift and start_w is not None and prev_w is not None:
+            episodes_raw.append((start_w, prev_w))
+
+        # Fallback: if no episodes inferred from status, use drift_start_window
+        if not episodes_raw and drift_start_window is not None:
+            max_w = max(r["window_id"] for r in window_records)
+            if drift_start_window <= max_w:
+                episodes_raw.append((drift_start_window, max_w))
+
+    # Infer primary drift_start_window if still None
+    if drift_start_window is None and episodes_raw:
+        drift_start_window = episodes_raw[0][0]
+
+    # 2. Confusion matrix and score tracking
     for r in window_records:
         w_id = r["window_id"]
         status = r.get("ground_truth_status", "stable")
         detected = bool(r.get("drift_detected", False))
         score = float(r.get("drift_score", 0.0))
 
-        # Track per-feature PSI values
         for feat, psi_val in r.get("feature_psi", {}).items():
             all_feature_psi.setdefault(feat, []).append(float(psi_val))
 
@@ -75,8 +118,6 @@ def calculate_drift_metrics(
             drift_scores_drifted.append(score)
             if detected:
                 tp += 1
-                if first_alert_window is None:
-                    first_alert_window = w_id
             else:
                 fn += 1
         else:
@@ -94,12 +135,55 @@ def calculate_drift_metrics(
     precision = (tp / (tp + fp)) if (tp + fp) > 0 else 0.0
     f1 = (2 * precision * detection_rate / (precision + detection_rate)) if (precision + detection_rate) > 0 else 0.0
 
-    # Detection delay: windows elapsed between drift onset and first true detection
-    detection_delay: int | None = None
-    if drift_start_window is not None and first_alert_window is not None:
-        detection_delay = max(0, first_alert_window - drift_start_window)
+    # 3. Episode-aware detection delay and missed episode tracking
+    episode_results: list[dict[str, Any]] = []
+    episode_delays: list[int] = []
+    missed_episodes: list[dict[str, Any]] = []
 
-    # Per-feature PSI summary
+    for ep_idx, (ep_start, ep_end) in enumerate(episodes_raw, start=1):
+        ep_alerts = [
+            r["window_id"]
+            for r in window_records
+            if r.get("drift_detected", False) and ep_start <= r["window_id"] <= ep_end
+        ]
+        if ep_alerts:
+            first_alert = ep_alerts[0]
+            delay = first_alert - ep_start
+            episode_delays.append(delay)
+            episode_results.append({
+                "episode_id": ep_idx,
+                "start_window": ep_start,
+                "end_window": ep_end,
+                "detected": True,
+                "first_alert_window": first_alert,
+                "detection_delay": delay,
+                "total_alerts": len(ep_alerts),
+            })
+        else:
+            missed_ep = {
+                "episode_id": ep_idx,
+                "start_window": ep_start,
+                "end_window": ep_end,
+            }
+            missed_episodes.append(missed_ep)
+            episode_results.append({
+                "episode_id": ep_idx,
+                "start_window": ep_start,
+                "end_window": ep_end,
+                "detected": False,
+                "first_alert_window": None,
+                "detection_delay": None,
+                "total_alerts": 0,
+            })
+
+    mean_detection_delay = (
+        round(float(np.mean(episode_delays)), 4) if episode_delays else None
+    )
+    # Scalar detection_delay for backward compatibility: delay of first detected episode
+    scalar_delay = episode_delays[0] if episode_delays else None
+    first_alert_window = episode_results[0]["first_alert_window"] if (episode_results and episode_results[0]["detected"]) else None
+
+    # 4. Per-feature PSI summary
     per_feature_summary = {}
     for feat, scores in all_feature_psi.items():
         per_feature_summary[feat] = {
@@ -120,9 +204,13 @@ def calculate_drift_metrics(
         "false_alarm_rate": round(false_alarm_rate, 4),
         "precision": round(precision, 4),
         "f1_score": round(f1, 4),
-        "detection_delay": detection_delay,
+        "detection_delay": scalar_delay,
+        "mean_detection_delay": mean_detection_delay,
         "first_alert_window": first_alert_window,
         "drift_start_window": drift_start_window,
+        "episodes": episode_results,
+        "episode_delays": episode_delays,
+        "missed_episodes": missed_episodes,
         "mean_drift_score_stable": round(float(np.mean(drift_scores_stable)), 4) if drift_scores_stable else 0.0,
         "mean_drift_score_drifted": round(float(np.mean(drift_scores_drifted)), 4) if drift_scores_drifted else 0.0,
         "per_feature_summary": per_feature_summary,
