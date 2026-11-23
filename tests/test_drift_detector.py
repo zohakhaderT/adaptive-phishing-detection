@@ -234,7 +234,7 @@ def test_quantile_collapse_prevention():
 
 
 def test_missing_and_nan_values_handled():
-    """Verify that scattered NaNs and non-finite values are filtered without error."""
+    """Verify that scattered NaNs and non-finite values are filtered into missing bucket without error."""
     ref_series = pd.Series([1.0, 2.0, np.nan, 4.0, np.inf, 5.0] * 50)
     cur_series = pd.Series([1.0, 2.0, 3.0, np.nan, 4.0, 5.0] * 50)
 
@@ -243,13 +243,62 @@ def test_missing_and_nan_values_handled():
     assert psi >= 0.0
 
 
-def test_all_nan_raises_error():
-    """Verify that an entirely empty/NaN feature column raises an informative ValueError."""
-    ref_series = pd.Series([np.nan, np.nan, np.nan])
-    cur_series = pd.Series([1.0, 2.0, 3.0])
+def test_identical_missing_value_proportions():
+    """Verify that identical missing-value proportions between reference and current do not cause artificial drift."""
+    # 20% missing values in both reference and current
+    ref_values = [10.0, 20.0, 30.0, 40.0, np.nan] * 100
+    cur_values = [10.0, 20.0, 30.0, 40.0, np.nan] * 100
 
-    with pytest.raises(ValueError, match="at least one valid value"):
-        _feature_psi(ref_series, cur_series)
+    psi = _feature_psi(pd.Series(ref_values), pd.Series(cur_values))
+    assert psi < 0.02
+
+
+def test_increased_missing_value_proportion():
+    """Verify that a surge in missing values in the current window is detected as feature drift."""
+    # Reference has 0% missing values
+    ref_values = [10.0, 20.0, 30.0, 40.0, 50.0] * 100
+    # Current has 50% missing values
+    cur_values = [10.0, 20.0, 30.0, 40.0, 50.0] * 50 + [np.nan] * 250
+
+    psi = _feature_psi(pd.Series(ref_values), pd.Series(cur_values))
+    assert psi > 0.20
+
+
+def test_decreased_missing_value_proportion():
+    """Verify that a significant drop in missing values between reference and current is detected."""
+    # Reference has 40% missing values
+    ref_values = [10.0, 20.0, 30.0, np.nan, np.nan] * 100
+    # Current has 0% missing values
+    cur_values = [10.0, 20.0, 30.0, 15.0, 25.0] * 100
+
+    psi = _feature_psi(pd.Series(ref_values), pd.Series(cur_values))
+    assert psi > 0.20
+
+
+def test_entirely_missing_current_feature():
+    """Verify that an entirely missing feature column in current data triggers high PSI without crashing."""
+    ref_values = pd.Series(np.random.default_rng(42).integers(10, 50, 500).astype(float))
+    cur_all_nan = pd.Series([np.nan] * 500)
+
+    psi = _feature_psi(ref_values, cur_all_nan)
+    assert np.isfinite(psi)
+    assert psi > 0.50
+
+
+def test_infinite_values_handled_as_missing():
+    """Verify that +inf and -inf values are treated safely as non-finite/missing."""
+    ref_values = pd.Series([1.0, 2.0, 3.0, 4.0, 5.0] * 100)
+    cur_values = pd.Series([1.0, 2.0, 3.0, np.inf, -np.inf] * 100)
+
+    psi = _feature_psi(ref_values, cur_values)
+    assert np.isfinite(psi)
+    assert psi > 0.15
+
+
+def test_empty_feature_raises_error():
+    """Verify that zero-length reference or current data raises an informative ValueError."""
+    with pytest.raises(ValueError, match="must not be empty"):
+        _feature_psi(pd.Series([], dtype=float), pd.Series([1.0, 2.0]))
 
 
 def test_input_validations():

@@ -40,6 +40,10 @@ def _feature_psi(
     """
     Calculate Population Stability Index (PSI) for one feature.
 
+    Incorporates an explicit missing-value bucket to capture shifts in
+    missing/non-finite value proportions (NaN, +inf, -inf) between
+    reference data and streaming evaluation windows.
+
     Parameters
     ----------
     reference : pd.Series or np.ndarray
@@ -56,59 +60,102 @@ def _feature_psi(
     float
         Calculated non-negative PSI score.
     """
-    ref = pd.to_numeric(pd.Series(reference), errors="coerce").to_numpy(dtype=float)
-    cur = pd.to_numeric(pd.Series(current), errors="coerce").to_numpy(dtype=float)
+    ref_series = pd.Series(reference)
+    cur_series = pd.Series(current)
 
-    ref = ref[np.isfinite(ref)]
-    cur = cur[np.isfinite(cur)]
+    n_ref_total = len(ref_series)
+    n_cur_total = len(cur_series)
 
-    if len(ref) == 0 or len(cur) == 0:
-        raise ValueError("Each feature needs at least one valid value.")
+    if n_ref_total == 0 or n_cur_total == 0:
+        raise ValueError("Reference and current data must not be empty.")
 
-    unique_ref = np.unique(ref)
-    unique_cur = np.unique(cur)
+    ref_raw = pd.to_numeric(ref_series, errors="coerce").to_numpy(dtype=float)
+    cur_raw = pd.to_numeric(cur_series, errors="coerce").to_numpy(dtype=float)
 
-    # Constant feature check: if both reference and current have the identical single value
-    if len(unique_ref) == 1 and len(unique_cur) == 1 and unique_ref[0] == unique_cur[0]:
+    # Missing & non-finite value masking (NaN, +inf, -inf)
+    ref_missing_mask = ~np.isfinite(ref_raw)
+    cur_missing_mask = ~np.isfinite(cur_raw)
+
+    ref_missing_count = int(np.sum(ref_missing_mask))
+    cur_missing_count = int(np.sum(cur_missing_mask))
+
+    ref_valid = ref_raw[~ref_missing_mask]
+    cur_valid = cur_raw[~cur_missing_mask]
+
+    # Special Case A: Both datasets are entirely non-finite / missing
+    if len(ref_valid) == 0 and len(cur_valid) == 0:
+        # Identical 100% missing proportion -> no distribution drift
         return 0.0
 
-    # Low-cardinality features (e.g. binary indicators or small discrete counts)
+    # Special Case B: Reference has no valid values, but current does (or vice-versa)
+    if len(ref_valid) == 0:
+        # Reference is 100% missing; current has valid values -> massive shift
+        ref_counts = np.array([ref_missing_count, 0])
+        cur_counts = np.array([cur_missing_count, len(cur_valid)])
+        ref_prop = (ref_counts + epsilon) / (ref_counts.sum() + epsilon * len(ref_counts))
+        cur_prop = (cur_counts + epsilon) / (cur_counts.sum() + epsilon * len(cur_counts))
+        psi = np.sum((cur_prop - ref_prop) * np.log(cur_prop / ref_prop))
+        return max(0.0, float(psi))
+
+    unique_ref = np.unique(ref_valid)
+    unique_cur = np.unique(cur_valid) if len(cur_valid) > 0 else np.array([])
+
+    # Special Case C: Constant feature invariance check
+    # If both reference and current have no missing values, and both have identical constant value
+    if (
+        ref_missing_count == 0
+        and cur_missing_count == 0
+        and len(unique_ref) == 1
+        and len(unique_cur) == 1
+        and unique_ref[0] == unique_cur[0]
+    ):
+        return 0.0
+
+    # Low-cardinality / categorical features
     if len(unique_ref) <= 10:
         categories = unique_ref
 
-        ref_counts = np.append(
-            [np.sum(ref == value) for value in categories],
-            np.sum(~np.isin(ref, categories)),
-        )
-        cur_counts = np.append(
-            [np.sum(cur == value) for value in categories],
-            np.sum(~np.isin(cur, categories)),
-        )
+        # Counts for categories + unseen categories + missing bucket
+        unseen_cur_count = int(np.sum(~np.isin(cur_valid, categories))) if len(cur_valid) > 0 else 0
+
+        ref_counts = np.concatenate([
+            [int(np.sum(ref_valid == val)) for val in categories],
+            [0],  # unseen category count in reference is 0
+            [ref_missing_count],  # missing bucket
+        ])
+        cur_counts = np.concatenate([
+            [int(np.sum(cur_valid == val)) for val in categories] if len(cur_valid) > 0 else [0] * len(categories),
+            [unseen_cur_count],
+            [cur_missing_count],  # missing bucket
+        ])
     else:
-        # Higher-cardinality features: derive quantile boundaries from reference data
+        # Continuous / high-cardinality features: quantile binning derived from ref_valid
         n_quantiles = min(bins, len(unique_ref))
-        quantiles = np.quantile(ref, np.linspace(0, 1, n_quantiles + 1))
+        quantiles = np.quantile(ref_valid, np.linspace(0, 1, n_quantiles + 1))
 
         internal_edges = np.unique(quantiles[1:-1])
         internal_edges = internal_edges[
-            (internal_edges > ref.min()) & (internal_edges < ref.max())
+            (internal_edges > ref_valid.min()) & (internal_edges < ref_valid.max())
         ]
 
         if len(internal_edges) == 0:
             # Fallback if quantile edges collapsed due to heavily repeated values
-            if ref.min() < ref.max():
-                uniform_edges = np.linspace(ref.min(), ref.max(), n_quantiles + 1)[1:-1]
+            if ref_valid.min() < ref_valid.max():
+                uniform_edges = np.linspace(ref_valid.min(), ref_valid.max(), n_quantiles + 1)[1:-1]
                 internal_edges = np.unique(uniform_edges)
             else:
                 categories = unique_ref
-                ref_counts = np.append(
-                    [np.sum(ref == value) for value in categories],
-                    np.sum(~np.isin(ref, categories)),
-                )
-                cur_counts = np.append(
-                    [np.sum(cur == value) for value in categories],
-                    np.sum(~np.isin(cur, categories)),
-                )
+                unseen_cur_count = int(np.sum(~np.isin(cur_valid, categories))) if len(cur_valid) > 0 else 0
+                ref_counts = np.concatenate([
+                    [int(np.sum(ref_valid == val)) for val in categories],
+                    [0],
+                    [ref_missing_count],
+                ])
+                cur_counts = np.concatenate([
+                    [int(np.sum(cur_valid == val)) for val in categories] if len(cur_valid) > 0 else [0] * len(categories),
+                    [unseen_cur_count],
+                    [cur_missing_count],
+                ])
                 ref_prop = (ref_counts + epsilon) / (
                     ref_counts.sum() + epsilon * len(ref_counts)
                 )
@@ -119,8 +166,15 @@ def _feature_psi(
                 return max(0.0, float(psi))
 
         edges = np.concatenate(([-np.inf], internal_edges, [np.inf]))
-        ref_counts, _ = np.histogram(ref, bins=edges)
-        cur_counts, _ = np.histogram(cur, bins=edges)
+        ref_hist, _ = np.histogram(ref_valid, bins=edges)
+        cur_hist = (
+            np.histogram(cur_valid, bins=edges)[0]
+            if len(cur_valid) > 0
+            else np.zeros(len(ref_hist), dtype=int)
+        )
+
+        ref_counts = np.append(ref_hist, ref_missing_count)
+        cur_counts = np.append(cur_hist, cur_missing_count)
 
     ref_prop = (ref_counts + epsilon) / (
         ref_counts.sum() + epsilon * len(ref_counts)
