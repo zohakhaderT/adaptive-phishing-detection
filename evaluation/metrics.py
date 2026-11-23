@@ -130,10 +130,28 @@ def calculate_drift_metrics(
     total_drifted = tp + fn
     total_stable = fp + tn
 
-    detection_rate = (tp / total_drifted) if total_drifted > 0 else 0.0
-    false_alarm_rate = (fp / total_stable) if total_stable > 0 else 0.0
-    precision = (tp / (tp + fp)) if (tp + fp) > 0 else 0.0
-    f1 = (2 * precision * detection_rate / (precision + detection_rate)) if (precision + detection_rate) > 0 else 0.0
+    # Detection Rate (Recall): undefined (None) if there are no ground-truth drifted windows
+    detection_rate: float | None = (
+        round(tp / total_drifted, 4) if total_drifted > 0 else None
+    )
+
+    # False Alarm Rate: 0.0 if no false alarms in stable regime, None if no stable windows exist
+    false_alarm_rate: float | None = (
+        round(fp / total_stable, 4) if total_stable > 0 else None
+    )
+
+    # Precision: undefined (None) if no positive alerts were predicted (tp + fp == 0)
+    precision: float | None = (
+        round(tp / (tp + fp), 4) if (tp + fp) > 0 else None
+    )
+
+    # F1 Score: undefined (None) if either precision or recall is undefined
+    f1_score: float | None = None
+    if precision is not None and detection_rate is not None:
+        if (precision + detection_rate) > 0:
+            f1_score = round(2 * precision * detection_rate / (precision + detection_rate), 4)
+        else:
+            f1_score = 0.0
 
     # 3. Episode-aware detection delay and missed episode tracking
     episode_results: list[dict[str, Any]] = []
@@ -200,10 +218,10 @@ def calculate_drift_metrics(
         "false_positives": fp,
         "true_negatives": tn,
         "false_negatives": fn,
-        "detection_rate": round(detection_rate, 4),
-        "false_alarm_rate": round(false_alarm_rate, 4),
-        "precision": round(precision, 4),
-        "f1_score": round(f1, 4),
+        "detection_rate": detection_rate,
+        "false_alarm_rate": false_alarm_rate,
+        "precision": precision,
+        "f1_score": f1_score,
         "detection_delay": scalar_delay,
         "mean_detection_delay": mean_detection_delay,
         "first_alert_window": first_alert_window,

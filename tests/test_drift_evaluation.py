@@ -184,3 +184,47 @@ def test_multiple_alerts_within_one_drift_episode():
     # Delay is determined by first alert: 3 - 2 = 1
     assert metrics["episodes"][0]["detection_delay"] == 1
     assert metrics["episode_delays"] == [1]
+
+
+def test_stable_stream_undefined_metrics_handled():
+    """Verify that pure stable streams with no alerts properly set precision, recall, and F1 to None."""
+    records = [
+        {"window_id": i, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.02, "feature_psi": {"f1": 0.01}}
+        for i in range(1, 11)
+    ]
+
+    metrics = calculate_drift_metrics(records)
+
+    assert metrics["total_windows"] == 10
+    assert metrics["stable_windows"] == 10
+    assert metrics["drifted_windows"] == 0
+    assert metrics["true_positives"] == 0
+    assert metrics["false_positives"] == 0
+    # Zero false alarms in non-empty stable regime is valid 0.0
+    assert metrics["false_alarm_rate"] == 0.0
+    # Precision, Recall (detection_rate), and F1 are mathematically undefined (None)
+    assert metrics["detection_rate"] is None
+    assert metrics["precision"] is None
+    assert metrics["f1_score"] is None
+    assert metrics["detection_delay"] is None
+    assert metrics["first_alert_window"] is None
+
+
+def test_stable_stream_with_false_alarm_undefined_recall():
+    """Verify metrics when a stable stream has false alarms: precision=0.0, recall=None, f1=None."""
+    records = [
+        {"window_id": 1, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.02, "feature_psi": {}},
+        {"window_id": 2, "ground_truth_status": "stable", "drift_detected": True, "drift_score": 0.30, "feature_psi": {}},
+        {"window_id": 3, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.05, "feature_psi": {}},
+    ]
+
+    metrics = calculate_drift_metrics(records)
+
+    assert metrics["false_positives"] == 1
+    assert metrics["false_alarm_rate"] == round(1 / 3, 4)
+    # Precision is defined: 0 / 1 = 0.0
+    assert metrics["precision"] == 0.0
+    # Recall (detection_rate) is undefined because there are no actual drifted windows
+    assert metrics["detection_rate"] is None
+    # F1 is undefined because recall is undefined
+    assert metrics["f1_score"] is None

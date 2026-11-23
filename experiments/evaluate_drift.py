@@ -87,13 +87,17 @@ def evaluate_and_visualize(
     for sc in scenarios:
         m = scenario_metrics[sc]
         delay_str = str(m['detection_delay']) if m['detection_delay'] is not None else "N/A"
+        det_str = f"{m['detection_rate']:<10.4f}" if m['detection_rate'] is not None else f"{'N/A':<10}"
+        far_str = f"{m['false_alarm_rate']:<8.4f}" if m['false_alarm_rate'] is not None else f"{'N/A':<8}"
+        prec_str = f"{m['precision']:<10.4f}" if m['precision'] is not None else f"{'N/A':<10}"
+        f1_str = f"{m['f1_score']:<6.4f}" if m['f1_score'] is not None else f"{'N/A':<6}"
         print(
             f"{sc.capitalize():<12} | "
-            f"{m['detection_rate']:<10.4f} | "
-            f"{m['false_alarm_rate']:<8.4f} | "
+            f"{det_str} | "
+            f"{far_str} | "
             f"{delay_str:<8} | "
-            f"{m['precision']:<10.4f} | "
-            f"{m['f1_score']:<6.4f}"
+            f"{prec_str} | "
+            f"{f1_str}"
         )
     print("=" * 70)
 
@@ -291,7 +295,7 @@ def evaluate_and_visualize(
     summary_rows = []
     for sc, m in scenario_metrics.items():
         row = {"scenario": sc}
-        row.update({k: v for k, v in m.items() if not isinstance(v, dict)})
+        row.update({k: (v if v is not None else "N/A") for k, v in m.items() if not isinstance(v, (dict, list))})
         summary_rows.append(row)
     summary_csv_path = out_path / "drift_evaluation_summary.csv"
     pd.DataFrame(summary_rows).to_csv(summary_csv_path, index=False)
