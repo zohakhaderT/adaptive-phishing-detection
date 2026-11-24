@@ -1,0 +1,57 @@
+
+PHISHING URL DETECTION PROJECT
+DATASET INVESTIGATION REPORT
+================================
+
+1. DATASET OVERVIEW
+
+Total rows: 235795
+Total columns: 17
+Unique feature vectors: 27886
+Exact duplicate rows: 207667
+
+2. CONFLICTING LABEL INVESTIGATION
+
+Conflicting feature vectors: 242
+Rows belonging to conflicting groups: 130681
+
+Label distribution within conflicting groups:
+Phishing (label 1): 129647 (99.20876%)
+Legitimate (label 0): 1034 (0.79124%)
+
+Each conflicting feature vector contains both labels.
+
+3. GROUPED TRAIN-TEST EVALUATION
+
+Training samples: 179696
+Testing samples: 56099
+Overlapping feature vectors: 0
+
+Accuracy: 99.62%
+ROC-AUC: 99.78%
+
+Confusion Matrix:
+[[34234, 29],
+ [184, 21652]]
+
+4. ORIGINAL BASELINE
+
+Training samples: 188636
+Testing samples: 47159
+Accuracy: 99.60%
+ROC-AUC: 99.78%
+
+5. CONCLUSION
+
+A grouped train-test split was performed to prevent
+identical feature vectors from appearing in both
+training and testing sets.
+
+The grouped evaluation achieved 99.62% accuracy
+and 99.78% ROC-AUC.
+
+The original dataset was not modified.
+The grouped evaluation was performed separately.
+
+These results do not establish performance under
+future concept drift.
