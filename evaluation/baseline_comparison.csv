@@ -2,5 +2,5 @@ Metric,Original baseline,Grouped evaluation
 Training samples,188636,179696.0
 Testing samples,47159,56099.0
 Feature vector overlap,Not checked,0.0
-Accuracy,0.996,0.9962
-ROC-AUC,0.9978,0.9978
+Accuracy,0.99597107657075,0.9962031408759514
+ROC-AUC,0.9977992518347151,0.997826157412787
