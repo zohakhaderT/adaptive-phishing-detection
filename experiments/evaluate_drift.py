@@ -198,8 +198,53 @@ def evaluate_and_visualize(
     # 5. Threshold Sensitivity Analysis
     print("[*] Running Threshold Sensitivity Analysis Grid Sweep...")
     ref_slice = baseline_data.iloc[:window_size].copy()
-    stream_slice = baseline_data.iloc[window_size : window_size * (total_windows + 1)].copy()
+    stream_slice = baseline_data.iloc[
+        window_size : window_size * (total_windows + 1)
+    ].copy()
 
+    psi_thresholds = [
+        0.10, 0.15, 0.20, 0.25, 0.30,
+        0.40, 0.50, 0.75, 1.00, 2.00
+    ]
+
+    drift_thresholds = [
+        0.10, 0.15, 0.20, 0.25, 0.30,
+        0.35, 0.40, 0.45, 0.50, 0.55,
+        0.60, 0.75
+    ]
+
+    shift_magnitudes = [0.5, 0.75, 1.0, 1.5, 2.0]
+
+    magnitude_results = []
+
+    print("[*] Running Drift Magnitude Sensitivity Analysis...")
+
+    for magnitude in shift_magnitudes:
+        print(f"    Testing shift magnitude: {magnitude}")
+
+        test_stream = list(
+            generate_stream(
+                data=stream_slice,
+                window_size=window_size,
+                drift_type="sudden",
+                drift_start_window=6,
+                shift_magnitude=magnitude,
+                random_seed=seed,
+            )
+        )
+
+        results = sweep_threshold_sensitivity(
+            reference_data=ref_slice,
+            stream_windows=test_stream,
+            psi_thresholds=psi_thresholds,
+            drift_thresholds=drift_thresholds,
+            drift_start_window=6,
+        )
+
+        for result in results:
+            result["shift_magnitude"] = magnitude
+            magnitude_results.append(result)
+        # Run the original threshold sensitivity experiment
     test_stream = list(
         generate_stream(
             data=stream_slice,
@@ -210,9 +255,6 @@ def evaluate_and_visualize(
         )
     )
 
-    psi_thresholds = [0.10, 0.15, 0.20, 0.25, 0.30]
-    drift_thresholds = [0.10, 0.15, 0.20, 0.25, 0.30, 0.35]
-
     sensitivity_results = sweep_threshold_sensitivity(
         reference_data=ref_slice,
         stream_windows=test_stream,
@@ -222,9 +264,21 @@ def evaluate_and_visualize(
     )
 
     sens_df = pd.DataFrame(sensitivity_results)
-    sens_csv_path = out_path / "threshold_sensitivity_results.csv"
-    sens_df.to_csv(sens_csv_path, index=False)
-    print(f"    Saved: {sens_csv_path}")
+
+    sensitivity_path = out_path / "threshold_sensitivity_results.csv"
+    sens_df.to_csv(sensitivity_path, index=False)
+
+    print(f"    Saved: {sensitivity_path}")
+    magnitude_df = pd.DataFrame(magnitude_results)
+
+    magnitude_path = os.path.join(
+        output_dir,
+        "drift_magnitude_sensitivity.csv"
+    )
+
+    magnitude_df.to_csv(magnitude_path, index=False)
+
+    print(f"    Saved: {magnitude_path}")
 
     # 6. Generate Visualization 3: Sensitivity Trade-Off Curves
     print("[*] Generating Figure 3: Threshold Sensitivity Trade-Offs...")
