@@ -47,7 +47,8 @@ model = XGBClassifier(
 model.fit(X_train, y_train)
 
 predictions = model.predict(X_test)
-probabilities = model.predict_proba(X_test)[:, 1]
+phishing_idx = list(model.classes_).index(1)
+probabilities = model.predict_proba(X_test)[:, phishing_idx]
 
 print("Accuracy:", round(accuracy_score(y_test, predictions), 4))
 print("ROC-AUC:", round(roc_auc_score(y_test, probabilities), 4))
