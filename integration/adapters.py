@@ -1,4 +1,4 @@
-"""Adapters between the pipeline and the other members' modules (Member 5).
+﻿"""Adapters between the pipeline and the other members' modules (Member 5).
 
 Everything specific to M1 / M2 / M3 lives in this one file. If a teammate renames a
 function or changes a return format, the fix is here, not in main_pipeline.py.
@@ -66,8 +66,8 @@ def psi_detector(reference, window, window_id, psi_threshold=0.20,
         inner = np.unique(np.quantile(ref, np.linspace(0, 1, bins + 1))[1:-1])
         if len(inner) == 0:
             continue
-        r = np.bincount(np.digitize(ref, inner), minlength=len(inner) + 1) / len(ref)
-        c = np.bincount(np.digitize(cur, inner), minlength=len(inner) + 1) / len(cur)
+        r = np.bincount(np.digitize(ref, inner, right=True), minlength=len(inner) + 1) / len(ref)
+        c = np.bincount(np.digitize(cur, inner, right=True), minlength=len(inner) + 1) / len(cur)
         r, c = np.clip(r, eps, None), np.clip(c, eps, None)
         if float(np.sum((c - r) * np.log(c / r))) > psi_threshold:
             shifted.append(col)

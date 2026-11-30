@@ -1,4 +1,4 @@
-"""End-to-end pipeline (Member 5).
+﻿"""End-to-end pipeline (Member 5).
 
 For every window of URL feature rows:
     predict (M1 model) -> check drift (M2) -> adapt if drift (M3) -> next window.
@@ -77,7 +77,7 @@ def to_int_labels(series, phishing_label):
         low = series.astype(str).str.lower()
         return low.map(lambda v: phishing_label if "phish" in v or v in ("1", "bad", "malicious")
                        else 1 - phishing_label).astype(int)
-    return series.astype(int)
+    return 1 - series.astype(int)  # features.csv: 0 = phishing; M1 model: 1 = phishing
 
 
 def load_dataset(cfg):
