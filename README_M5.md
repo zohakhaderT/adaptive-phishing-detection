@@ -48,7 +48,7 @@ M3's default uncertainty filter (0.15) is kept.
 | Periodic | 0.9219 | 0.8845 | 2 | 6000 |
 | Adaptive | 0.9755 | 0.9656 | 1 | 50 |
 
-M2 flagged the 6 changed features at window 5 (detection delay 0, 0 false alarms).
+M2 detected drift at window 5 (detection delay 0, 0 false alarms). It flagged 4 of the 6 features with injected drift (url_length, hostname_length, num_hyphens, num_subdomains) and missed path_length and num_digits.
 M3 selected and verified 50 samples at window 5 and retrained on 550.
 
 ## Limitations
