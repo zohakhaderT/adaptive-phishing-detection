@@ -181,8 +181,8 @@ def load_adaptation(spec="auto"):
     spec "auto"/"stand-in": the stand-in above. "pkg.module:function": Member 3's
     entry point, called as function(drift_event, window_data, pipeline=model,
     predict_proba=model.predict_proba)."""
-    if spec in ("auto", "stand-in"):
-        updater = StandInUpdater()
+    if spec in ("auto", "stand-in", "m3"):
+        updater = importlib.import_module("integration.m3_adapter").M3Updater() if spec == "m3" else StandInUpdater()
 
         def fn(event, data, model):
             return normalise_adaptation(updater(event, data, model, model.predict_proba), model)
