@@ -16,12 +16,17 @@ Conflicting feature vectors: 242
 Rows belonging to conflicting groups: 130681
 
 Label distribution within conflicting groups:
-Phishing (label 1): 129647 (99.20876%)
-Legitimate (label 0): 1034 (0.79124%)
+Raw PhiUSIIL dataset convention: 0 = Phishing, 1 = Legitimate.
+Legitimate (raw label 1): 129647 (99.20876%)
+Phishing (raw label 0): 1034 (0.79124%)
 
 Each conflicting feature vector contains both labels.
 
 3. GROUPED TRAIN-TEST EVALUATION
+
+Model label convention (y = (df["label"] == 0).astype(int)):
+- Class 0 = Legitimate (raw label 1)
+- Class 1 = Phishing (raw label 0)
 
 Training samples: 179696
 Testing samples: 56099
@@ -30,15 +35,16 @@ Overlapping feature vectors: 0
 Accuracy: 99.62%
 ROC-AUC: 99.78%
 
-Confusion Matrix:
-[[34234, 29],
+Confusion Matrix (rows = actual, cols = predicted; [0 = Legitimate, 1 = Phishing]):
+[[34232, 31],
  [184, 21652]]
+(TN = 34232, FP = 31, FN = 184, TP = 21652)
 
 4. ORIGINAL BASELINE
 
 Training samples: 188636
 Testing samples: 47159
-Accuracy: 99.60%
+Accuracy: 99.59%
 ROC-AUC: 99.78%
 
 5. CONCLUSION

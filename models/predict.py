@@ -37,6 +37,14 @@ def _load_model():
     return True
 
 
+def get_phishing_probability(model, probabilities):
+    """Return the predicted probability of phishing (model class 1) using model.classes_."""
+    classes = list(model.classes_)
+    if 1 not in classes:
+        raise ValueError("Model classes_ does not contain phishing class 1.")
+    return float(probabilities[classes.index(1)])
+
+
 def predict_url(url):
     if not _load_model():
         raise FileNotFoundError(
@@ -52,8 +60,17 @@ def predict_url(url):
 
     prediction = int(_model.predict(input_df)[0])
     probabilities = _model.predict_proba(input_df)[0]
+    phishing_prob = get_phishing_probability(_model, probabilities)
+    classes = list(_model.classes_)
+
+    if prediction == 1:
+        confidence = phishing_prob
+    elif 0 in classes:
+        confidence = float(probabilities[classes.index(0)])
+    else:
+        confidence = 1.0 - phishing_prob
 
     return {
         "prediction": "phishing" if prediction == 1 else "legitimate",
-        "confidence": float(probabilities[prediction]),
+        "confidence": confidence,
     }

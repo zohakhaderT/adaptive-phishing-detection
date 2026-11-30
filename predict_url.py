@@ -7,15 +7,28 @@ import joblib
 import pandas as pd
 from urllib.parse import urlparse
 
-MODEL_FOLDER = "/content/drive/MyDrive/Phishing_Project"
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+MODEL_FOLDER = os.path.join(PROJECT_ROOT, "models")
 
-FEATURE_COLUMNS = joblib.load(
-    os.path.join(MODEL_FOLDER, "feature_columns.joblib")
-)
+_feature_columns = None
+_model = None
 
-model = joblib.load(
-    os.path.join(MODEL_FOLDER, "xgboost_baseline.joblib")
-)
+
+def _load_model():
+    global _feature_columns, _model
+
+    if _model is not None and _feature_columns is not None:
+        return True
+
+    feature_columns_path = os.path.join(MODEL_FOLDER, "feature_columns.joblib")
+    model_path = os.path.join(MODEL_FOLDER, "xgboost_baseline.joblib")
+
+    if not os.path.exists(feature_columns_path) or not os.path.exists(model_path):
+        return False
+
+    _feature_columns = joblib.load(feature_columns_path)
+    _model = joblib.load(model_path)
+    return True
 
 def extract_features(url):
     url = str(url).strip()
@@ -61,22 +74,35 @@ def extract_features(url):
     }
 
 def predict_url(url):
+    if not _load_model():
+        raise FileNotFoundError(
+            "Trained model files are missing from the models folder."
+        )
+
     features = extract_features(url)
 
     input_df = pd.DataFrame(
-        [[features[col] for col in FEATURE_COLUMNS]],
-        columns=FEATURE_COLUMNS
+        [[features[col] for col in _feature_columns]],
+        columns=_feature_columns,
     )
 
-    prediction = int(model.predict(input_df)[0])
-    probabilities = model.predict_proba(input_df)[0]
+    prediction = int(_model.predict(input_df)[0])
+    probabilities = _model.predict_proba(input_df)[0]
+    classes = list(_model.classes_)
+    if 1 not in classes:
+        raise ValueError("Model classes_ does not contain phishing class 1.")
+    phishing_prob = float(probabilities[classes.index(1)])
+    if prediction == 1:
+        confidence = phishing_prob
+    elif 0 in classes:
+        confidence = float(probabilities[classes.index(0)])
+    else:
+        confidence = 1.0 - phishing_prob
 
     return {
         "url": url,
         "prediction": "PHISHING" if prediction == 1 else "LEGITIMATE",
-        "model_confidence": round(
-            float(probabilities[prediction]) * 100, 2
-        )
+        "model_confidence": round(confidence * 100, 2),
     }
 
 if __name__ == "__main__":

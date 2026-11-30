@@ -8,7 +8,7 @@ from sklearn.model_selection import (
     GroupShuffleSplit,
     train_test_split,
 )
-from sklearn.metrics import accuracy_score, roc_auc_score
+from sklearn.metrics import accuracy_score, confusion_matrix, roc_auc_score
 from xgboost import XGBClassifier
 
 
@@ -27,7 +27,16 @@ df = pd.read_csv(DATA_PATH)
 FEATURE_COLUMNS = [col for col in df.columns if col != "label"]
 
 X = df[FEATURE_COLUMNS]
+# Raw PhiUSIIL dataset: 0 = Phishing, 1 = Legitimate.
+# Project model convention: 0 = Legitimate, 1 = Phishing.
 y = (df["label"] == 0).astype(int)
+
+
+def _phishing_class_index(model):
+    classes = list(model.classes_)
+    if 1 not in classes:
+        raise ValueError("Model classes_ does not contain phishing class 1.")
+    return classes.index(1)
 
 # Same XGBoost parameters for both evaluations
 MODEL_PARAMS = {
@@ -59,7 +68,7 @@ baseline_model.fit(X_train_base, y_train_base)
 baseline_predictions = baseline_model.predict(X_test_base)
 baseline_probabilities = baseline_model.predict_proba(
     X_test_base
-)[:, 1]
+)[:, _phishing_class_index(baseline_model)]
 
 baseline_accuracy = accuracy_score(
     y_test_base, baseline_predictions
@@ -91,10 +100,13 @@ grouped_model = XGBClassifier(**MODEL_PARAMS)
 grouped_model.fit(X_train, y_train)
 
 grouped_predictions = grouped_model.predict(X_test)
-grouped_probabilities = grouped_model.predict_proba(X_test)[:, 1]
+grouped_probabilities = grouped_model.predict_proba(X_test)[
+    :, _phishing_class_index(grouped_model)
+]
 
 grouped_accuracy = accuracy_score(y_test, grouped_predictions)
 grouped_auc = roc_auc_score(y_test, grouped_probabilities)
+grouped_cm = confusion_matrix(y_test, grouped_predictions, labels=[0, 1])
 
 overlap = len(
     set(groups[train_idx]) & set(groups[test_idx])
@@ -146,6 +158,8 @@ print("Grouped testing samples:", len(X_test))
 print("Feature vector overlap:", overlap)
 print("Grouped accuracy:", grouped_accuracy)
 print("Grouped ROC-AUC:", grouped_auc)
+print("Grouped confusion matrix (rows/cols: [0=Legitimate, 1=Phishing]):")
+print(grouped_cm)
 
 print("\nComparison report saved:", report_path)
 print("Grouped model saved:", model_path)
