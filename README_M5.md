@@ -1,4 +1,4 @@
-# Member 5: pipeline, logging, tests, strategy comparison
+﻿# Member 5: pipeline, logging, tests, strategy comparison
 
 Run everything from the repo root.
 
@@ -44,33 +44,33 @@ Only rows with a revealed label are passed, marked verified. The replay buffer i
 because M3's updater retrains from scratch and needs both classes.
 `UNCERTAINTY_THRESHOLD = 0.5` (no uncertainty filtering). M3's default is 0.15.
 
-## Preliminary results (1 run, seed default, OLD model: not yet re-run on M1's retrained models)
+## Results (1 run, seed default, M1 retrained models)
 
 ### M2 stream, sudden drift at window 5 (headline)
 | Strategy | Macro F1 | Macro F1 after drift | Updates | Labels used |
 |---|---|---|---|---|
-| Static | 0.5939 | 0.3003 | 0 | 0 |
-| Periodic | 0.8065 | 0.6468 | 2 | 6000 |
-| Adaptive | 0.9441 | 0.9026 | 1 | 50 |
+| Static | 0.5940 | 0.3006 | 0 | 0 |
+| Periodic | 0.8066 | 0.6468 | 2 | 6000 |
+| Adaptive | 0.9409 | 0.8977 | 1 | 50 |
 
 M2's detector flagged drift at window 5 (delay 0, 0 false alarms) and all 6 injected features.
 
 ### Own stream, sudden drift at window 5 (milder)
 | Strategy | Macro F1 | Macro F1 after drift | Updates | Labels used |
 |---|---|---|---|---|
-| Static | 0.8552 | 0.7837 | 0 | 0 |
-| Periodic | 0.9219 | 0.8845 | 2 | 6000 |
-| Adaptive | 0.9755 | 0.9656 | 1 | 50 |
+| Static | 0.8597 | 0.7907 | 0 | 0 |
+| Periodic | 0.9220 | 0.8845 | 2 | 6000 |
+| Adaptive | 0.9761 | 0.9665 | 1 | 50 |
 
-Same result with M3's threshold at 0.15 or 0.5. M2's detector flagged drift at window 5 (delay 0, 0 false alarms) but only 4 of the 6 injected features
+Same result with M3's threshold at 0.15 or 0.5 (from the earlier run, not re-checked on the retrained model). M2's detector flagged drift at window 5 (delay 0, 0 false alarms) but only 4 of the 6 injected features
 (missed `path_length` and `num_digits`).
 
 ### Stable scenario (no drift, M2 stream)
-Adaptive: 0 updates, 0 labels used, 0 false alarms, macro F1 0.9957. Periodic still retrains on schedule (2 updates, 6000 labels).
+Adaptive: 0 updates, 0 labels used, 0 false alarms, macro F1 0.9958. Periodic still retrains on schedule (2 updates, 6000 labels).
 
 ### Finding for M3
 On M2's harsher stream, M3's default 0.15 uncertainty filter selected 0 samples (the model was confidently wrong after the shift), so
-adaptation trained only on the seed rows and macro F1 stayed at 0.594. With the threshold at 0.5 it selected 50 and F1 reached 0.944.
+adaptation trained only on the seed rows and macro F1 stayed at 0.594. With the threshold at 0.5 it selected 50 and F1 reached 0.941.
 Uncertainty-only selection cannot help when the model is confidently wrong. This is not yet checked against M3's `sample_selector.py`.
 
 ## Limitations
@@ -83,3 +83,8 @@ Uncertainty-only selection cannot help when the model is confidently wrong. This
 - Threshold 0.5 disables M3's uncertainty filtering, which favours adaptive.
 - Periodic retraining uses true labels of all rows in the lookback windows (an upper bound on label cost).
 - All numbers use the model from before M1's retraining.
+
+Stable scenario: adaptive had 0 updates and 0 false alarms. The stream is drawn from the full dataset, so results may be optimistic until M1 provides a held-out split.
+
+
+
