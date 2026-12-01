@@ -5,7 +5,7 @@ import xgboost as xgb
 from features.feature_extractor import extract_features, FEATURE_COLUMNS
 
 PROJECT_DIR = Path(__file__).resolve().parent
-MODEL_PATH = PROJECT_DIR / "models" / "xgboost_baseline.json"
+MODEL_PATH = PROJECT_DIR / "models" / "xgboost_grouped.json"
 
 model = xgb.XGBClassifier()
 model.load_model(str(MODEL_PATH))
