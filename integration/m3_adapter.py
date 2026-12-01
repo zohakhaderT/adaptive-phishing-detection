@@ -1,4 +1,4 @@
-﻿"""Wrapper: runs Member 3's AdaptationPipeline inside the M5 pipeline.
+"""Wrapper: runs Member 3's AdaptationPipeline inside the M5 pipeline.
 Same call style as StandInUpdater, used via adapters.load_adaptation("m3")."""
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from integration.adapters import phishing_proba
 
 # None = M3's own default (0.15: only uncertain samples are used).
 # 0.5 = no uncertainty filtering (every verified sample is used).
-UNCERTAINTY_THRESHOLD = None
+UNCERTAINTY_THRESHOLD = 0.5
 WORK_DIR = Path("evaluation") / "m3_runtime"
 
 

@@ -1,4 +1,4 @@
-﻿"""End-to-end pipeline (Member 5).
+"""End-to-end pipeline (Member 5).
 
 For every window of URL feature rows:
     predict (M1 model) -> check drift (M2) -> adapt if drift (M3) -> next window.
@@ -45,6 +45,7 @@ class Config:
     n_windows: int = 12
     drift_start: int = 5             # first window with injected drift
     drift_kind: str = "sudden"       # sudden | gradual
+    stream: str = "own"              # own | m2 (Member 2 generate_stream)
     severity: float = 0.8            # features are scaled by (1 + severity) after the onset
     shift_features: tuple = ("url_length", "hostname_length", "path_length", "num_digits",
                              "num_hyphens", "num_subdomains")
@@ -93,7 +94,40 @@ def load_dataset(cfg):
     return df[cols].astype(float), to_int_labels(df[label_col], cfg.phishing_label)
 
 
+def build_stream_m2(X, y, cfg):
+    """Windows from Member 2's generate_stream(). The label travels as an extra column
+    that is never shifted, then is split off, so the window format stays {"id","X","y"}."""
+    from drift.stream_generator import generate_stream
+    need = cfg.window_size * cfg.n_windows
+    if len(X) < need:
+        raise ValueError(f"Need {need} rows for {cfg.n_windows} windows, have {len(X)}.")
+    idx = np.random.default_rng(cfg.seed).permutation(len(X))[:need]
+    X, y = X.iloc[idx].reset_index(drop=True), y.iloc[idx].reset_index(drop=True)
+    shift_cols = [c for c in cfg.shift_features if c in X.columns] or list(X.columns[:3])
+    data = X.copy()
+    data["__label__"] = y.to_numpy()
+    kind = "none" if cfg.drift_start > cfg.n_windows else cfg.drift_kind
+    gen = generate_stream(data, window_size=cfg.window_size, drift_type=kind,
+                          drift_start_window=int(cfg.drift_start),
+                          features_to_shift=shift_cols,
+                          shift_magnitude=1.0 + float(cfg.severity),
+                          random_seed=int(cfg.seed))
+    windows = []
+    for w in gen:
+        d = w["data"]
+        windows.append({"id": int(w["window_id"]),
+                        "X": d.drop(columns="__label__").astype(float).reset_index(drop=True),
+                        "y": d["__label__"].astype(int).reset_index(drop=True)})
+    return windows[:cfg.n_windows], shift_cols
+
+
 def build_stream(X, y, cfg):
+    if getattr(cfg, "stream", "own") == "m2":
+        return build_stream_m2(X, y, cfg)
+    return build_stream_own(X, y, cfg)
+
+
+def build_stream_own(X, y, cfg):
     """Cut the data into windows and inject drift from cfg.drift_start on.
     Placeholder for M2's generate_stream(): swap it in here once its signature is wired."""
     need = cfg.window_size * cfg.n_windows
@@ -275,7 +309,7 @@ def parse_args(argv=None):
     ap.add_argument("--strategy", default="all", choices=["static", "periodic", "adaptive", "all"])
     d = Config()
     for f in ("data", "model", "feature_columns", "label_col", "detector", "adaptation", "out_dir",
-              "log_predictions", "publish", "drift_kind"):
+              "log_predictions", "publish", "drift_kind", "stream"):
         ap.add_argument("--" + f.replace("_", "-"), default=getattr(d, f))
     for f in ("phishing_label", "window_size", "n_windows", "drift_start", "seed",
               "retrain_every", "retrain_lookback", "min_labels"):
