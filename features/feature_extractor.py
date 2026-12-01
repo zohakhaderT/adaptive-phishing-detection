@@ -1,25 +1,13 @@
-
 import re
 import ipaddress
 from urllib.parse import urlparse
 
 FEATURE_COLUMNS = [
-    "url_length",
-    "hostname_length",
-    "path_length",
-    "query_length",
-    "num_digits",
-    "num_dots",
-    "num_hyphens",
-    "num_underscores",
-    "num_at_symbols",
-    "num_percent_symbols",
-    "num_slashes",
-    "num_query_parameters",
-    "num_subdomains",
-    "has_ip_address",
-    "uses_https",
-    "has_suspicious_keyword",
+    "url_length", "hostname_length", "path_length", "query_length",
+    "num_digits", "num_dots", "num_hyphens", "num_underscores",
+    "num_at_symbols", "num_percent_symbols", "num_slashes",
+    "num_query_parameters", "num_subdomains", "has_ip_address",
+    "uses_https", "has_suspicious_keyword",
 ]
 
 SUSPICIOUS_KEYWORDS = [
@@ -27,14 +15,17 @@ SUSPICIOUS_KEYWORDS = [
     "account", "password", "signin", "bank"
 ]
 
-
 def extract_features(url):
     url = str(url).strip()
 
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
         url = "http://" + url
 
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        parsed = urlparse(url.replace("[.]", "."))
+
     hostname = parsed.hostname or ""
     path = parsed.path or ""
     query = parsed.query or ""
