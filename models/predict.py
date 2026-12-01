@@ -5,7 +5,7 @@ import xgboost as xgb
 from features.feature_extractor import extract_features, FEATURE_COLUMNS
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MODEL_PATH = PROJECT_ROOT / "models" / "xgboost_baseline.json"
+MODEL_PATH = PROJECT_ROOT / "models" / "xgboost_grouped.json"
 
 _model = None
 
@@ -17,7 +17,7 @@ def _load_model():
         return
 
     if not MODEL_PATH.exists():
-        raise FileNotFoundError("Baseline JSON model is missing.")
+        raise FileNotFoundError("Grouped JSON model is missing.")
 
     _model = xgb.XGBClassifier()
     _model.load_model(str(MODEL_PATH))
