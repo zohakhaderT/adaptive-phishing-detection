@@ -1,4 +1,4 @@
-﻿"""Adapters between the pipeline and the other members' modules (Member 5).
+"""Adapters between the pipeline and the other members' modules (Member 5).
 
 Everything specific to M1 / M2 / M3 lives in this one file. If a teammate renames a
 function or changes a return format, the fix is here, not in main_pipeline.py.

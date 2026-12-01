@@ -1,67 +1,85 @@
-﻿# Member 5: pipeline, logging, tests, strategy comparison
+# Member 5: pipeline, logging, tests, strategy comparison
 
 Run everything from the repo root.
 
     pip install pandas numpy scikit-learn joblib xgboost==2.1.4 pytest
-    python main_pipeline.py --demo                                            # synthetic data, no other files needed
-    python main_pipeline.py --strategy all                                    # real data + M1 model, M2 detector if it imports, stand-in adaptation
-    python main_pipeline.py --strategy all --detector m2 --adaptation m3      # real M1 + M2 + M3 modules
+    python main_pipeline.py --demo                                                          # synthetic data, no other files needed
+    python main_pipeline.py --strategy all --detector m2 --adaptation m3                    # own stream (mild drift)
+    python main_pipeline.py --strategy all --detector m2 --adaptation m3 --stream m2        # M2 generate_stream (harsher drift)
+    python main_pipeline.py --strategy all --detector m2 --adaptation m3 --stream m2 --drift-start 99   # stable scenario (no drift)
     python -m pytest tests
 
 Logs go to `evaluation/results/<strategy>/`; the `--publish` strategy (default `adaptive`) is also
 copied to `evaluation/results/`, which is where the backend and dashboard read.
 `comparison.csv` / `comparison.md` hold the static / periodic / adaptive table.
-`evaluation/m3_runtime/` holds M3's model and replay-buffer files from a run. Do not commit it.
+Use `--out-dir` to write a run elsewhere. Do not commit `evaluation/m3_runtime/` or `evaluation/results_*`.
 
 ## Files
 | File | Purpose |
 |---|---|
-| `main_pipeline.py` | stream builder, label policy, the three strategies, CLI |
+| `main_pipeline.py` | stream builders, label policy, the three strategies, CLI |
 | `integration/adapters.py` | the only place that knows M1 / M2 / M3 function names and formats |
 | `integration/m3_adapter.py` | wrapper that runs M3's `AdaptationPipeline` inside this pipeline |
-| `drift/` | M2's drift detector (`detect_drift`) |
-| `adaptation/` | M3's adaptation module (selector, verification, replay buffer, model updater) |
-| `evaluation/metrics.py` | precision, recall, F1, detection delay, false alarms, recovery |
+| `drift/drift_detector.py`, `drift/stream_generator.py` | M2's detector and stream generator |
+| `adaptation/` | M3's adaptation module |
+| `evaluation/metrics.py` | M2's drift metrics plus M5's pipeline metrics (no function names overlap) |
 | `evaluation/result_logger.py` | writes the CSV / JSON logs in the formats the backend reads |
-| `experiments/demo_data.py` | synthetic 16-feature data for `--demo` and the tests |
-| `tests/test_pipeline.py` | 8 tests |
+| `experiments/demo_data.py`, `experiments/validate_phiusiil_drift.py` | demo data (M5), PhiUSIIL drift validation (M2) |
+| `tests/` | 8 pipeline tests (M5) + 44 tests (M2) = 52 |
 
-## What is real and what is a stand-in
-- M1 model: real (`--model`, default `models/xgboost_grouped.joblib`). On Windows use `xgboost==2.1.4`.
-- Drift detector: M2's `drift.drift_detector.detect_drift` (`--detector m2`). A PSI stand-in is used only if it cannot be imported.
-- Adaptation: M3's `AdaptationPipeline` via `--adaptation m3`. Without that flag a stand-in
-  (verified-label update + replay buffer) is used. Any other function can be passed as
-  `--adaptation pkg.module:function`, called as
-  `function(drift_event, window_data, pipeline=model, predict_proba=model.predict_proba)`.
-- Stream: built here with injected drift (features scaled after `--drift-start`). Not yet replaced by M2's `generate_stream()`.
+## Label convention (confirmed by M1)
+Raw dataset: 0 = phishing, 1 = legitimate. Model output: 0 = legitimate, 1 = phishing.
+The conversion happens once, in `load_dataset` (`to_int_labels`), equivalent to `y = (df["label"] == 0).astype(int)`.
+Phishing probability is read through `model.classes_` (`integration/adapters.py: phishing_proba`).
+
+## What is real
+- M1 model: real (`--model`, default `models/xgboost_grouped.joblib`).
+- Drift detector: M2's `drift.drift_detector.detect_drift` (`--detector m2`).
+- Stream: `--stream own` (default, features scaled by 1 + severity) or `--stream m2` (M2's `generate_stream()`; the label column travels with the data and is never shifted).
+- Adaptation: M3's `AdaptationPipeline` via `--adaptation m3`.
 
 ## How M3's module is connected
-`integration/m3_adapter.py` converts each window into M3's list of sample dicts
-(`url`, `features`, `label`, `verified`, `confidence`). Only rows with a revealed label are passed, marked verified.
-The replay buffer is seeded with 500 pre-drift labelled rows, because M3's updater retrains from scratch and needs both classes.
-M3's default uncertainty filter (0.15) is kept.
+`integration/m3_adapter.py` converts each window into M3's sample dicts (`url`, `features`, `label`, `verified`, `confidence`).
+Only rows with a revealed label are passed, marked verified. The replay buffer is seeded with 500 pre-drift labelled rows
+because M3's updater retrains from scratch and needs both classes.
+`UNCERTAINTY_THRESHOLD = 0.5` (no uncertainty filtering). M3's default is 0.15.
 
-## Preliminary results (M1 + M2 + M3 real modules, 1 run, seed default)
+## Preliminary results (1 run, seed default, OLD model: not yet re-run on M1's retrained models)
+
+### M2 stream, sudden drift at window 5 (headline)
+| Strategy | Macro F1 | Macro F1 after drift | Updates | Labels used |
+|---|---|---|---|---|
+| Static | 0.5939 | 0.3003 | 0 | 0 |
+| Periodic | 0.8065 | 0.6468 | 2 | 6000 |
+| Adaptive | 0.9441 | 0.9026 | 1 | 50 |
+
+M2's detector flagged drift at window 5 (delay 0, 0 false alarms) and all 6 injected features.
+
+### Own stream, sudden drift at window 5 (milder)
 | Strategy | Macro F1 | Macro F1 after drift | Updates | Labels used |
 |---|---|---|---|---|
 | Static | 0.8552 | 0.7837 | 0 | 0 |
 | Periodic | 0.9219 | 0.8845 | 2 | 6000 |
 | Adaptive | 0.9755 | 0.9656 | 1 | 50 |
 
-M2 detected drift at window 5 (detection delay 0, 0 false alarms). It flagged 4 of the 6 features with injected drift (url_length, hostname_length, num_hyphens, num_subdomains) and missed path_length and num_digits.
-M3 selected and verified 50 samples at window 5 and retrained on 550.
+Same result with M3's threshold at 0.15 or 0.5. M2's detector flagged drift at window 5 (delay 0, 0 false alarms) but only 4 of the 6 injected features
+(missed `path_length` and `num_digits`).
+
+### Stable scenario (no drift, M2 stream)
+Adaptive: 0 updates, 0 labels used, 0 false alarms, macro F1 0.9957. Periodic still retrains on schedule (2 updates, 6000 labels).
+
+### Finding for M3
+On M2's harsher stream, M3's default 0.15 uncertainty filter selected 0 samples (the model was confidently wrong after the shift), so
+adaptation trained only on the seed rows and macro F1 stayed at 0.594. With the threshold at 0.5 it selected 50 and F1 reached 0.944.
+Uncertainty-only selection cannot help when the model is confidently wrong. This is not yet checked against M3's `sample_selector.py`.
 
 ## Limitations
-- One run, one seed, one drift type (sudden, severity 0.8). Not yet averaged over seeds or drift types.
-- The drift is artificial: features are scaled in code, not collected from real traffic.
+- One run, one seed, sudden drift only. Not averaged over seeds or drift types.
+- Drift is synthetic. Features are altered in code, not collected from real traffic.
 - The stream comes from the full dataset; M1's model may have seen these rows in training, so results may be optimistic.
-- Label verification is simulated: true labels of the most uncertain samples are revealed as if an analyst verified them.
-- M3 receives placeholder URLs (`http://w5.local/12`) because her selector needs unique valid URLs. It never sees real URL text here.
-- M3's updater retrains from scratch, while the stand-in continued boosting the existing model, so the two are not a like-for-like comparison.
+- Label verification is simulated: true labels are revealed as if an analyst verified them.
+- M3 receives placeholder URLs (`http://w5.local/12`); it never sees real URL text here.
+- M3's updater retrains from scratch, so it is not a like-for-like comparison with the earlier stand-in.
+- Threshold 0.5 disables M3's uncertainty filtering, which favours adaptive.
 - Periodic retraining uses true labels of all rows in the lookback windows (an upper bound on label cost).
-
-## Assumptions to confirm with the team
-1. Which label value means phishing (`--phishing-label`, default 1). `features.csv` uses 0 = phishing; the pipeline converts it to 1 = phishing once. Do not convert twice.
-2. Whether M3 accepts placeholder URLs and the 0.15 uncertainty filter.
-3. Window data passed to adaptation: `{"window_id", "urls": None, "features": DataFrame, "labels": Series with NaN for unverified}`.
-4. M1's held-out test split, to avoid training overlap.
+- All numbers use the model from before M1's retraining.
