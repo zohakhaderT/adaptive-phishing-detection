@@ -1,25 +1,22 @@
-import os
+from pathlib import Path
 import pandas as pd
 import xgboost as xgb
 
-from features.feature_extractor import extract_features
+from features.feature_extractor import extract_features, FEATURE_COLUMNS
 
-MODEL_FOLDER = os.path.join(
-    "/content/drive/MyDrive/Phishing_Project", "models"
-)
-
-MODEL_PATH = os.path.join(
-    MODEL_FOLDER, "xgboost_baseline.json"
-)
-
-FEATURE_COLUMNS_PATH = os.path.join(
-    MODEL_FOLDER, "feature_columns.joblib"
-)
-
-FEATURE_COLUMNS = __import__("joblib").load(FEATURE_COLUMNS_PATH)
+PROJECT_DIR = Path(__file__).resolve().parent
+MODEL_PATH = PROJECT_DIR / "models" / "xgboost_baseline.json"
 
 model = xgb.XGBClassifier()
-model.load_model(MODEL_PATH)
+model.load_model(str(MODEL_PATH))
+
+# Validate feature names and their order
+model_features = list(model.feature_names_in_)
+
+if model_features != FEATURE_COLUMNS:
+    raise ValueError(
+        "Model features do not match shared FEATURE_COLUMNS."
+    )
 
 
 def predict_url(url):
