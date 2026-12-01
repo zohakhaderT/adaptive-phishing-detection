@@ -1,37 +1,34 @@
-import os
+from pathlib import Path
 import pandas as pd
 import xgboost as xgb
-import joblib
 
-from features.feature_extractor import extract_features
+from features.feature_extractor import extract_features, FEATURE_COLUMNS
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-MODEL_FOLDER = os.path.join(PROJECT_ROOT, "models")
-MODEL_PATH = os.path.join(MODEL_FOLDER, "xgboost_baseline.json")
-FEATURE_COLUMNS_PATH = os.path.join(MODEL_FOLDER, "feature_columns.joblib")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+MODEL_PATH = PROJECT_ROOT / "models" / "xgboost_baseline.json"
 
 _model = None
-_feature_columns = None
 
 
 def _load_model():
-    global _model, _feature_columns
+    global _model
 
-    if _model is not None and _feature_columns is not None:
-        return True
+    if _model is not None:
+        return
 
-    if not os.path.exists(MODEL_PATH):
+    if not MODEL_PATH.exists():
         raise FileNotFoundError("Baseline JSON model is missing.")
 
-    if not os.path.exists(FEATURE_COLUMNS_PATH):
-        raise FileNotFoundError("Feature columns file is missing.")
-
     _model = xgb.XGBClassifier()
-    _model.load_model(MODEL_PATH)
-    _feature_columns = joblib.load(FEATURE_COLUMNS_PATH)
+    _model.load_model(str(MODEL_PATH))
 
-    return True
+    model_features = list(_model.feature_names_in_)
+
+    if model_features != FEATURE_COLUMNS:
+        _model = None
+        raise ValueError(
+            "Model features do not match shared FEATURE_COLUMNS."
+        )
 
 
 def predict_url(url):
@@ -40,8 +37,8 @@ def predict_url(url):
     features = extract_features(url)
 
     input_df = pd.DataFrame(
-        [[features[col] for col in _feature_columns]],
-        columns=_feature_columns
+        [[features[col] for col in FEATURE_COLUMNS]],
+        columns=FEATURE_COLUMNS
     )
 
     prediction = int(_model.predict(input_df)[0])
