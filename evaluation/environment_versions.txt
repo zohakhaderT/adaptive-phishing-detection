@@ -1,0 +1,3 @@
+Python ML environment
+XGBoost: 3.4.1
+scikit-learn: 1.6.1
