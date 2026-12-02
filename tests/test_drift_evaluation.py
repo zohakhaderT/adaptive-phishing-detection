@@ -228,3 +228,20 @@ def test_stable_stream_with_false_alarm_undefined_recall():
     assert metrics["detection_rate"] is None
     # F1 is undefined because recall is undefined
     assert metrics["f1_score"] is None
+
+
+def test_unsorted_records_recurring_episodes_delay():
+    """Verify episode identification and delay calculation are order-invariant by window_id."""
+    records = [
+        {"window_id": 6, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.4, "feature_psi": {}},
+        {"window_id": 2, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.1, "feature_psi": {}},
+        {"window_id": 4, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.0, "feature_psi": {}},
+        {"window_id": 1, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.0, "feature_psi": {}},
+        {"window_id": 5, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.1, "feature_psi": {}},
+        {"window_id": 3, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.5, "feature_psi": {}},
+    ]
+
+    metrics = calculate_drift_metrics(records)
+    assert len(metrics["episodes"]) == 2
+    assert metrics["episode_delays"] == [1, 1]
+    assert metrics["mean_detection_delay"] == 1.0

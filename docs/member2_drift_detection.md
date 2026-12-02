@@ -85,22 +85,22 @@ The system monitors $M$ agreed URL lexical features $F = \{f_1, f_2, \dots, f_M\
 
 ## 3. Critical Research Principles & Distinctions
 
-### 3.1 Feature Drift vs. Concept Drift
-A cornerstone of this research is the rigorous mathematical separation between **Feature Distribution Drift** and **Concept Drift**:
+### 3.1 Five Distinct Concepts (Scope & Research Integrity)
+A cornerstone of this research is keeping five distinct concepts strictly separated in both code and claims:
 
-```
-Feature Distribution Shift (Covariate Shift):
-    P_t(X) ≠ P_0(X), while P(Y | X) may remain stationary.
-    Monitored by PSI directly in an unsupervised manner (labels Y excluded).
+1. **Synthetic Injected Covariate Shift (`stream_generator.py`, `simulate_drift.py`):**
+   Controlled perturbations of $P(X)$ via `synthesize_feature_shift()` or mixtures with an independent `shifted_data` pool. Ground-truth onset windows and shift ratios are known by construction.
+2. **Real Chronological Concept Drift (NOT Demonstrated Here):**
+   Authentic temporal drift in live traffic where $P_t(Y \mid X) \neq P_0(Y \mid X)$ over real timestamps. Static tabular datasets such as PhiUSIIL lack authentic chronological timestamps; row order must **not** be claimed as genuine temporal evolution.
+3. **Unsupervised Distribution Drift Detection (`drift_detector.py`):**
+   PSI monitors marginal shifts in $P(X)$ over the 16 canonical URL lexical features (`FEATURE_COLUMNS`), strictly excluding labels (`Y`) and metadata (`source_row_id`).
+4. **Model Performance Degradation (Downstream Evaluation):**
+   A PSI alert does **not** prove classifier accuracy or F1 has degraded (e.g., benign CDN or URL-length shifts can move $P(X)$ without changing $P(Y \mid X)$). Performance degradation and recovery require downstream labeled verification and evaluation coordinated with Member 3 and Member 5.
+5. **Adversarial URL Transformations (Out of Member 2 Scope):**
+   Member 3 provides an offline `adversarial_generator.py` transformation utility. Member 2 does **not** implement or claim adversarial replay or adversarial training.
 
-Concept Drift:
-    P_t(Y | X) ≠ P_0(Y | X).
-    Changes the fundamental relationship between URL features X and class labels Y.
-```
-
-- **Unsupervised Monitoring in Network Gateways:** In high-throughput network proxies, URLs arrive at thousands of requests per second. True ground-truth security labels ($Y \in \{0, 1\}$) are unavailable or delayed by days or weeks (awaiting threat intelligence feeds, manual sandbox detonations, or abuse reports). PSI provides real-time warning that incoming traffic no longer matches the training distribution $P(X)$.
-- **PSI Alone Does Not Establish Performance Degradation:** An alert indicates that feature statistics have shifted. However, unsupervised PSI cannot establish whether the downstream classifier's decision boundary has degraded. A shift in $P(X)$ could represent benign infrastructural changes (e.g. enterprise migration to new CDN paths) or novel adversarial obfuscation. Downstream verification (handled by Member 3's verification gate) is required to establish whether classifier retraining is necessary.
-- **Clarification on Online Learning:** The project framework triggers selective retraining when drift occurs. The drift detector itself does **not** perform true online incremental gradient learning; it functions as an unsupervised change-point detector that signals the downstream adaptation controller (Member 3).
+- **Unsupervised Monitoring in Network Gateways:** In high-throughput network proxies, true ground-truth security labels ($Y \in \{0, 1\}$) are unavailable or delayed. PSI provides real-time warning that incoming lexical feature distributions no longer match the reference distribution $P_0(X)$.
+- **Clarification on Online Learning:** The drift detector itself does **not** perform incremental gradient learning; it functions as an unsupervised change-point detector that emits structured drift alerts and adaptation-ready window payloads (`window_to_adaptation_payload`) to downstream consumers (Member 3 / Member 5).
 
 ### 3.2 Non-Temporal Data Realism & Synthetic vs. Real Experiments
 Static tabular datasets (e.g., PhiUSIIL) lack authentic, immutable chronological timestamps.
@@ -113,23 +113,40 @@ To maintain research rigor, Member 2 separates experiments into two distinct par
 2. **Real-Dataset Validation (`experiments/validate_phiusiil_drift.py`):**
    Applies controlled shifts directly to real URL feature samples from the PhiUSIIL dataset, testing detector sensitivity on empirical feature correlation structures without inventing timestamps or claiming unverified temporal evolution.
 
-### 3.3 Data Leakage Prevention
+### 3.3 Data Leakage Prevention & Split Enforcement
 - Bin edges $[e_1, \dots, e_{B-1}]$ are derived solely from reference data ($W_0$).
-- Stream windows ($W_t$) are evaluated strictly in forward chronological order without back-propagating future statistics or looking ahead.
-- Labels are completely withheld from the drift detection pipeline.
+- Stream windows ($W_t$) are evaluated strictly in forward order without back-propagating future statistics or looking ahead.
+- Labels (`label`) and row-tracking metadata (`source_row_id`) are excluded from PSI feature calculations.
+- **Held-Out Split Requirement (`experiments/validate_phiusiil_drift.py`):** Because the 235,795-row processed dataset (`data/processed/features.csv`) contains 207,667 exact duplicate feature rows, running drift evaluation on the unsplit dataset leaks Member 1's training rows into the stream. `validate_phiusiil_drift.py` enforces Member 1's `evaluation/split_indices.csv` (or explicit `split_indices` / `split_indices_path`) to filter strictly to held-out test rows, and refuses to run on `features.csv` if `evaluation/split_indices.csv` is missing rather than inventing a split.
 
 ---
 
-## 4. Controlled Stream Simulation Scenarios
+## 4. Controlled Stream Simulation, Configuration & Adaptation Contract
 
-The enhanced `stream_generator.py` and `simulate_drift.py` support four controlled stream regimes:
+### 4.1 Stream Modes & Shift Ratio Calculation
+`drift/stream_generator.py` (`generate_stream`) supports four controlled stream modes over windows of size $W$ (default from `config.yaml`: `stream.window_size = 500`):
+
+1. **Stationary (`none`):** Yields original rows sequentially (`window_id`, `start_index`, `end_index`, `data`).
+2. **Sudden (`sudden`):** `shift_ratio = 0.0` (`"stable"`) for `window_id < drift_start_window`, then `shift_ratio = 1.0` (`"drifted"`) for `window_id >= drift_start_window`.
+3. **Gradual (`gradual`):** `shift_ratio = 0.0` before `drift_start_window`; `shift_ratio = 1.0` at/after `effective_end_window` (`drift_start_window + 4` if omitted); for intermediate transitioning windows, `shift_ratio = (window_id - drift_start_window + 1) / (effective_end_window - drift_start_window + 1)`.
+4. **Recurring (`recurring`):** Alternates every `recurrence_period` windows between `"stable"` (`shift_ratio = 0.0`) and `"drifted"` (`shift_ratio = 1.0`).
+
+When `shifted_data is None`, `synthesize_feature_shift()` perturbs default lexical evasion features (`url_length`, `path_length`, `query_length`, `num_dots`, `num_hyphens`, `num_percent_symbols`, `num_query_parameters`, `num_subdomains`) or a user-specified `features_to_shift` list, producing a row-aligned shifted copy. In transitioning windows (`0 < shift_ratio < 1`), baseline rows occupy `[start, start + n_base)` and shifted rows occupy the disjoint complement `[start + n_base, start + window_len)`, guaranteeing each source row appears exactly once without duplication or skipping. When an independent `shifted_data` DataFrame is provided, schema is validated against `data.columns` and shifted rows are drawn sequentially without replacement (raising `ValueError` if shorter than required unless `allow_shifted_replacement=True` is explicitly set).
+
+### 4.2 Configuration Wiring (`config.yaml` & `drift/config.py`)
+`drift/config.py` (`load_drift_config`) loads and validates `project.random_seed`, `stream.window_size`, `drift.enabled`, `drift.psi_feature_threshold`, `drift.drift_score_threshold`, `drift.bins`, `drift.epsilon`, `drift.aggregation_method`, and `drift.monitored_features`. Both `detect_drift()`, `generate_stream()`, and the experiment scripts (`experiments/simulate_drift.py`, `experiments/evaluate_drift.py`, `experiments/validate_phiusiil_drift.py`) read from this configuration layer while allowing explicit call-site overrides.
+
+### 4.3 Stream-to-Adaptation Interface (`window_to_adaptation_payload`)
+`generate_stream` preserves the `"data"` DataFrame key for backward compatibility. For downstream adaptation (Member 3 / Member 5), `drift/stream_generator.py` provides `window_to_adaptation_payload(window, ...)` which validates required/allowed window keys and canonical feature dimensions, and emits:
+`{"window_id", "start_index", "end_index", "features", "urls", "labels", "drift_type", "shift_ratio", "drift_status"}`.
+Unlabeled streams yield `labels=None`, and URLs are kept separate (`urls=None` if not supplied or present in a URL column; URLs are never fabricated from feature vectors).
 
 | Scenario | Distribution Behavior | Ground Truth Description | Primary Benchmark Purpose |
 |---|---|---|---|
 | **Scenario 1: Stable Baseline** | Stationary: $P_t(X) \equiv P_0(X)$ | No drift throughout all 15 stream windows. | Measures **False Alarm Rate (FAR)** under pure random sampling noise. |
-| **Scenario 2: Sudden Shift** | Step Function: $P_t(X) = P_{\text{shift}}(X)$ for $t \ge 6$ | Abrupt lexical evasion shift at Window 6 (e.g. hex-encoding, subdomain bloat). | Measures **Detection Delay** and **True Positive Rate (TPR)** under sudden attacks. |
-| **Scenario 3: Gradual Drift** | Mixture: $P_t(X) = (1-\alpha_t)P_0 + \alpha_t P_{\text{shift}}$ | Linear mixture ramp ($\alpha_t \in [0.2, 1.0]$) across Windows 6 through 10. | Evaluates detector responsiveness to progressive phishing campaign rollouts. |
-| **Scenario 4: Recurring Shift** | Cyclic Square Wave: Oscillates every 3 windows | Periodic switches between standard campaigns and token-heavy campaigns. | Evaluates detector change-point behavior when distributions revert to baseline and re-trigger. |
+| **Scenario 2: Sudden Shift** | Step Function: $P_t(X) = P_{\text{shift}}(X)$ for $t \ge 6$ | Abrupt lexical evasion shift at Window 6. | Measures **Detection Delay** and **True Positive Rate (TPR)** under sudden shift. |
+| **Scenario 3: Gradual Drift** | Mixture: $P_t(X) = (1-\alpha_t)P_0 + \alpha_t P_{\text{shift}}$ | Linear mixture ramp across Windows 6 through 9, full shift from Window 10. | Evaluates detector responsiveness to progressive shift ramps. |
+| **Scenario 4: Recurring Shift** | Cyclic Square Wave: Oscillates every 3 windows | Switches between baseline (W1–3, W7–9, W13–15) and shifted (W4–6, W10–12). | Evaluates multi-episode delay and missed-episode tracking. |
 
 ---
 
@@ -191,3 +208,8 @@ The evaluation pipeline produces three visual figures saved in `evaluation/resul
 
 3. **Threshold Calibration:**
    - Standard empirical rules of thumb ($\text{PSI} < 0.10$: stable; $0.10 \le \text{PSI} < 0.20$: moderate shift; $\text{PSI} \ge 0.20$: significant shift) are adopted as default, but should be calibrated against domain-specific network baselines.
+
+4. **Cross-Member Integration Dependencies & Limitations:**
+   - **Shared Schema (`features/feature_extractor.py`):** Currently empty on `member2-drift`; `drift/schema.py` imports `FEATURE_COLUMNS` from `features.feature_extractor` when populated (on `member1-data-model-1`) and falls back to the identical 16-feature definition until merged.
+   - **Held-Out Split (`evaluation/split_indices.csv`):** Currently absent from the repository; Member 1 must export train/test split indices from `evaluation/grouped_evaluation.py` before full PhiUSIIL drift validation can run without leakage.
+   - **Real URLs for Adaptation:** `data/processed/features.csv` does not include raw URL strings; Member 3's `sample_selector.py` expects a valid `url` string per sample (currently handled in Member 5's `integration/m3_adapter.py` via placeholder URLs).

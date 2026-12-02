@@ -6,29 +6,14 @@ computes aggregate drift scores, and determines whether retraining or
 adaptation should be triggered.
 """
 
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 import numpy as np
 import pandas as pd
 
-
-FEATURE_COLUMNS = [
-    "url_length",
-    "hostname_length",
-    "path_length",
-    "query_length",
-    "num_digits",
-    "num_dots",
-    "num_hyphens",
-    "num_underscores",
-    "num_at_symbols",
-    "num_percent_symbols",
-    "num_slashes",
-    "num_query_parameters",
-    "num_subdomains",
-    "has_ip_address",
-    "uses_https",
-    "has_suspicious_keyword",
-]
+from drift.config import DriftConfig, load_drift_config
+from drift.schema import FEATURE_COLUMNS, validate_feature_list
 
 
 def _feature_psi(
@@ -191,12 +176,15 @@ def detect_drift(
     reference_data: pd.DataFrame,
     current_window: pd.DataFrame,
     window_id: int,
-    psi_feature_threshold: float = 0.20,
-    drift_score_threshold: float = 0.25,
+    psi_feature_threshold: float | None = None,
+    drift_score_threshold: float | None = None,
     features: list[str] | None = None,
-    aggregation_method: str = "fraction_shifted",
-    bins: int = 10,
-    epsilon: float = 1e-6,
+    aggregation_method: str | None = None,
+    bins: int | None = None,
+    epsilon: float | None = None,
+    *,
+    config: DriftConfig | Mapping[str, Any] | str | Path | None = None,
+    enabled: bool | None = None,
 ) -> dict[str, Any]:
     """
     Detect changes in URL feature distributions using Population Stability Index (PSI).
@@ -209,24 +197,36 @@ def detect_drift(
         Current streaming data window to evaluate for distribution shift.
     window_id : int
         Sequential identifier of the current streaming window.
-    psi_feature_threshold : float, default=0.20
-        Per-feature PSI threshold indicating significant feature drift (standard rule of thumb: 0.1-0.2).
-    drift_score_threshold : float, default=0.25
+    psi_feature_threshold : float | None, default=None
+        Per-feature PSI threshold indicating significant feature drift.
+        If None, uses `drift.psi_feature_threshold` from config (default 0.20).
+    drift_score_threshold : float | None, default=None
         Threshold on the aggregate drift score to declare a system drift alert.
+        If None, uses `drift.drift_score_threshold` from config (default 0.25).
     features : list[str] | None, default=None
-        Custom list of feature columns to monitor. If None, uses FEATURE_COLUMNS.
-    aggregation_method : str, default="fraction_shifted"
+        Custom list of feature columns to monitor.
+        If None, uses `drift.monitored_features` from config (canonical FEATURE_COLUMNS).
+    aggregation_method : str | None, default=None
         Method to calculate aggregate drift score: 'fraction_shifted', 'mean', or 'max'.
-    bins : int, default=10
+        If None, uses `drift.aggregation_method` from config (default 'fraction_shifted').
+    bins : int | None, default=None
         Number of quantile bins for continuous features.
-    epsilon : float, default=1e-6
+        If None, uses `drift.bins` from config (default 10).
+    epsilon : float | None, default=None
         Smoothing parameter for PSI calculation.
+        If None, uses `drift.epsilon` from config (default 1e-6).
+    config : DriftConfig | Mapping[str, Any] | str | Path | None, default=None
+        Optional configuration object, dict, or YAML path. If None, loads `config.yaml`.
+    enabled : bool | None, default=None
+        Override `drift.enabled` from config. When False, returns `drift_detected=False`
+        without flagging drift.
 
     Returns
     -------
     dict[str, Any]
         Dictionary containing:
         - drift_detected: bool indicating whether drift threshold was breached
+        - enabled: bool indicating whether drift detection was enabled
         - window_id: current window identifier
         - drift_score: aggregate drift score according to aggregation_method
         - feature_psi: dictionary mapping feature names to their individual PSI scores
@@ -239,30 +239,44 @@ def detect_drift(
     if not isinstance(reference_data, pd.DataFrame) or not isinstance(current_window, pd.DataFrame):
         raise TypeError("reference_data and current_window must be pandas DataFrames.")
 
-    if not 0.0 <= drift_score_threshold <= 1.0:
+    cfg = load_drift_config(config)
+
+    effective_enabled = cfg.enabled if enabled is None else enabled
+    effective_psi_threshold = cfg.psi_feature_threshold if psi_feature_threshold is None else psi_feature_threshold
+    effective_drift_threshold = cfg.drift_score_threshold if drift_score_threshold is None else drift_score_threshold
+    effective_aggregation = cfg.aggregation_method if aggregation_method is None else aggregation_method
+    effective_bins = cfg.bins if bins is None else bins
+    effective_epsilon = cfg.epsilon if epsilon is None else epsilon
+
+    if not isinstance(effective_enabled, bool):
+        raise TypeError("enabled must be a boolean.")
+
+    if not 0.0 <= effective_drift_threshold <= 1.0:
         raise ValueError("drift_score_threshold must be between 0 and 1.")
 
-    if psi_feature_threshold < 0:
+    if effective_psi_threshold < 0:
         raise ValueError("psi_feature_threshold cannot be negative.")
 
     valid_aggregations = {"fraction_shifted", "mean", "max"}
-    if aggregation_method not in valid_aggregations:
+    if effective_aggregation not in valid_aggregations:
         raise ValueError(
-            f"Invalid aggregation_method: '{aggregation_method}'. Choose from {sorted(valid_aggregations)}."
+            f"Invalid aggregation_method: '{effective_aggregation}'. Choose from {sorted(valid_aggregations)}."
         )
 
-    if bins < 2:
+    if isinstance(effective_bins, bool) or not isinstance(effective_bins, int) or effective_bins < 2:
         raise ValueError("bins must be an integer >= 2.")
 
-    if epsilon <= 0:
+    if effective_epsilon <= 0:
         raise ValueError("epsilon must be positive.")
 
     if reference_data.empty or current_window.empty:
         raise ValueError("Reference data and current window must not be empty.")
 
-    target_features = list(features) if features is not None else FEATURE_COLUMNS
-    if len(target_features) == 0:
-        raise ValueError("features list must not be empty.")
+    target_features = (
+        validate_feature_list(features, allow_custom_subset=True)
+        if features is not None
+        else list(cfg.monitored_features)
+    )
 
     missing_reference = [
         col for col in target_features if col not in reference_data.columns
@@ -281,6 +295,23 @@ def detect_drift(
             f"Current window is missing features: {missing_current}"
         )
 
+    if not effective_enabled:
+        return {
+            "drift_detected": False,
+            "enabled": False,
+            "window_id": int(window_id),
+            "drift_score": 0.0,
+            "feature_psi": {},
+            "shifted_features": [],
+            "mean_psi": 0.0,
+            "max_psi": 0.0,
+            "thresholds": {
+                "psi_feature_threshold": float(effective_psi_threshold),
+                "drift_score_threshold": float(effective_drift_threshold),
+            },
+            "aggregation_method": effective_aggregation,
+        }
+
     feature_psi: dict[str, float] = {}
     shifted_features: list[str] = []
 
@@ -288,26 +319,27 @@ def detect_drift(
         psi = _feature_psi(
             reference_data[column],
             current_window[column],
-            bins=bins,
-            epsilon=epsilon,
+            bins=effective_bins,
+            epsilon=effective_epsilon,
         )
         feature_psi[column] = round(float(psi), 4)
 
-        if psi >= psi_feature_threshold:
+        if psi >= effective_psi_threshold:
             shifted_features.append(column)
 
-    if aggregation_method == "fraction_shifted":
+    if effective_aggregation == "fraction_shifted":
         drift_score = len(shifted_features) / len(target_features)
-    elif aggregation_method == "mean":
+    elif effective_aggregation == "mean":
         drift_score = float(np.mean(list(feature_psi.values())))
-    elif aggregation_method == "max":
+    elif effective_aggregation == "max":
         drift_score = float(np.max(list(feature_psi.values())))
 
     mean_psi = float(np.mean(list(feature_psi.values())))
     max_psi = float(np.max(list(feature_psi.values())))
 
     return {
-        "drift_detected": bool(drift_score >= drift_score_threshold),
+        "drift_detected": bool(drift_score >= effective_drift_threshold),
+        "enabled": True,
         "window_id": int(window_id),
         "drift_score": round(float(drift_score), 4),
         "feature_psi": feature_psi,
@@ -315,8 +347,8 @@ def detect_drift(
         "mean_psi": round(mean_psi, 4),
         "max_psi": round(max_psi, 4),
         "thresholds": {
-            "psi_feature_threshold": float(psi_feature_threshold),
-            "drift_score_threshold": float(drift_score_threshold),
+            "psi_feature_threshold": float(effective_psi_threshold),
+            "drift_score_threshold": float(effective_drift_threshold),
         },
-        "aggregation_method": aggregation_method,
+        "aggregation_method": effective_aggregation,
     }

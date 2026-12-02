@@ -11,6 +11,7 @@ Executes quantitative evaluations of PSI-based drift detection:
 - Result exports: JSON and CSV metric summaries
 """
 
+from collections.abc import Mapping
 import json
 import os
 import sys
@@ -27,7 +28,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from drift.drift_detector import FEATURE_COLUMNS, detect_drift
+from drift.config import DriftConfig, load_drift_config
+from drift.drift_detector import FEATURE_COLUMNS
 from drift.stream_generator import generate_stream
 from evaluation.metrics import calculate_drift_metrics, sweep_threshold_sensitivity
 from experiments.simulate_drift import (
@@ -38,23 +40,32 @@ from experiments.simulate_drift import (
 
 def evaluate_and_visualize(
     output_dir: str = "evaluation/results",
-    seed: int = 42,
-    window_size: int = 500,
+    seed: int | None = None,
+    window_size: int | None = None,
     total_windows: int = 15,
+    *,
+    config: DriftConfig | Mapping[str, Any] | str | Path | None = None,
 ) -> dict[str, Any]:
     """
-    Run full drift evaluation pipeline, generate charts, and save summaries.
+    Run full synthetic drift evaluation pipeline, generate charts, and save summaries.
     """
+    cfg = load_drift_config(
+        config,
+        overrides={"window_size": window_size, "random_seed": seed},
+    )
+    effective_seed = cfg.random_seed
+    effective_window_size = cfg.window_size
+
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
     print("=" * 70)
-    print("MEMBER 2: DRIFT DETECTION BENCHMARK & EVALUATION")
+    print("MEMBER 2: DRIFT DETECTION BENCHMARK & EVALUATION (SYNTHETIC COVARIATE SHIFT)")
     print("=" * 70)
 
     # 1. Generate baseline data and execute scenarios
-    needed_rows = window_size * (total_windows + 2)
-    baseline_data = generate_baseline_dataset(n_samples=max(10000, needed_rows), seed=seed)
+    needed_rows = effective_window_size * (total_windows + 2)
+    baseline_data = generate_baseline_dataset(n_samples=max(10000, needed_rows), seed=effective_seed)
 
     scenarios = ["stable", "sudden", "gradual", "recurring"]
     scenario_runs: dict[str, dict[str, Any]] = {}
@@ -65,12 +76,13 @@ def evaluate_and_visualize(
         run_res = run_drift_scenario(
             scenario_name=sc,
             baseline_data=baseline_data,
-            window_size=window_size,
+            window_size=effective_window_size,
             total_windows=total_windows,
             drift_start_window=6,
             drift_end_window=10,
             recurrence_period=3,
-            random_seed=seed,
+            random_seed=effective_seed,
+            config=cfg,
         )
         scenario_runs[sc] = run_res
 
@@ -128,7 +140,13 @@ def evaluate_and_visualize(
         ax.plot(x, mean_psi, linestyle="--", linewidth=1.5, color="#2ca02c", label="Mean Feature PSI")
 
         # Threshold reference line
-        ax.axhline(0.25, color="#d62728", linestyle=":", linewidth=2, label="Drift Threshold (0.25)")
+        ax.axhline(
+            cfg.drift_score_threshold,
+            color="#d62728",
+            linestyle=":",
+            linewidth=2,
+            label=f"Drift Threshold ({cfg.drift_score_threshold})",
+        )
 
         # Highlight detection alerts
         alert_x = [x[i] for i in range(len(x)) if detected[i]]
@@ -161,7 +179,7 @@ def evaluate_and_visualize(
     print("[*] Generating Figure 2: Per-Feature PSI Heatmap (Sudden Shift)...")
     sudden_windows = scenario_runs["sudden"]["windows"]
     feature_matrix = []
-    features_monitored = FEATURE_COLUMNS
+    features_monitored = list(cfg.monitored_features)
 
     for feat in features_monitored:
         row = [w["feature_psi"].get(feat, 0.0) for w in sudden_windows]
@@ -197,9 +215,9 @@ def evaluate_and_visualize(
 
     # 5. Threshold Sensitivity Analysis
     print("[*] Running Threshold Sensitivity Analysis Grid Sweep...")
-    ref_slice = baseline_data.iloc[:window_size].copy()
+    ref_slice = baseline_data.iloc[:effective_window_size].copy()
     stream_slice = baseline_data.iloc[
-        window_size : window_size * (total_windows + 1)
+        effective_window_size : effective_window_size * (total_windows + 1)
     ].copy()
 
     psi_thresholds = [
@@ -225,11 +243,12 @@ def evaluate_and_visualize(
         test_stream = list(
             generate_stream(
                 data=stream_slice,
-                window_size=window_size,
+                window_size=effective_window_size,
                 drift_type="sudden",
                 drift_start_window=6,
                 shift_magnitude=magnitude,
-                random_seed=seed,
+                random_seed=effective_seed,
+                config=cfg,
             )
         )
 
@@ -239,6 +258,7 @@ def evaluate_and_visualize(
             psi_thresholds=psi_thresholds,
             drift_thresholds=drift_thresholds,
             drift_start_window=6,
+            config=cfg,
         )
 
         for result in results:
@@ -248,10 +268,11 @@ def evaluate_and_visualize(
     test_stream = list(
         generate_stream(
             data=stream_slice,
-            window_size=window_size,
+            window_size=effective_window_size,
             drift_type="sudden",
             drift_start_window=6,
-            random_seed=seed,
+            random_seed=effective_seed,
+            config=cfg,
         )
     )
 
@@ -261,6 +282,7 @@ def evaluate_and_visualize(
         psi_thresholds=psi_thresholds,
         drift_thresholds=drift_thresholds,
         drift_start_window=6,
+        config=cfg,
     )
 
     sens_df = pd.DataFrame(sensitivity_results)

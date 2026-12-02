@@ -12,8 +12,8 @@ Produces structured experiment output logs and trajectory JSON for evaluation.
 """
 
 import argparse
+from collections.abc import Mapping
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,8 +26,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from drift.config import DriftConfig, load_drift_config
 from drift.drift_detector import FEATURE_COLUMNS, detect_drift
-from drift.stream_generator import generate_stream, synthesize_feature_shift
+from drift.stream_generator import generate_stream
 
 
 def generate_baseline_dataset(n_samples: int = 10000, seed: int = 42) -> pd.DataFrame:
@@ -59,28 +60,43 @@ def generate_baseline_dataset(n_samples: int = 10000, seed: int = 42) -> pd.Data
 def run_drift_scenario(
     scenario_name: str,
     baseline_data: pd.DataFrame,
-    window_size: int = 500,
+    window_size: int | None = None,
     total_windows: int = 15,
     drift_start_window: int = 6,
     drift_end_window: int = 10,
     recurrence_period: int = 3,
-    psi_feature_threshold: float = 0.20,
-    drift_score_threshold: float = 0.25,
-    aggregation_method: str = "fraction_shifted",
-    random_seed: int = 42,
+    psi_feature_threshold: float | None = None,
+    drift_score_threshold: float | None = None,
+    aggregation_method: str | None = None,
+    random_seed: int | None = None,
+    *,
+    config: DriftConfig | Mapping[str, Any] | str | Path | None = None,
 ) -> dict[str, Any]:
     """
-    Execute a single controlled drift scenario over streaming windows.
+    Execute a single controlled synthetic drift scenario over streaming windows.
     """
-    total_samples = window_size * total_windows
-    if len(baseline_data) < total_samples:
+    cfg = load_drift_config(
+        config,
+        overrides={
+            "window_size": window_size,
+            "psi_feature_threshold": psi_feature_threshold,
+            "drift_score_threshold": drift_score_threshold,
+            "aggregation_method": aggregation_method,
+            "random_seed": random_seed,
+        },
+    )
+
+    total_samples = cfg.window_size * total_windows
+    required_rows = total_samples + cfg.window_size
+    if len(baseline_data) < required_rows:
         raise ValueError(
-            f"baseline_data has {len(baseline_data)} rows, need at least {total_samples}."
+            f"baseline_data has {len(baseline_data)} rows, need at least {required_rows} "
+            f"(1 reference window + {total_windows} stream windows)."
         )
 
     # Reference data for PSI comparison (W0: first window_size samples)
-    reference_data = baseline_data.iloc[:window_size].copy()
-    stream_source = baseline_data.iloc[window_size : total_samples + window_size].copy()
+    reference_data = baseline_data.iloc[: cfg.window_size].copy()
+    stream_source = baseline_data.iloc[cfg.window_size : required_rows].copy()
 
     # Determine stream generation settings per scenario
     if scenario_name == "stable":
@@ -96,12 +112,13 @@ def run_drift_scenario(
 
     stream_iter = generate_stream(
         data=stream_source,
-        window_size=window_size,
+        window_size=cfg.window_size,
         drift_type=drift_type,
         drift_start_window=drift_start_window,
         drift_end_window=drift_end_window,
         recurrence_period=recurrence_period,
-        random_seed=random_seed,
+        random_seed=cfg.random_seed,
+        config=cfg,
     )
 
     window_records = []
@@ -113,9 +130,7 @@ def run_drift_scenario(
             reference_data=reference_data,
             current_window=w_data,
             window_id=w_id,
-            psi_feature_threshold=psi_feature_threshold,
-            drift_score_threshold=drift_score_threshold,
-            aggregation_method=aggregation_method,
+            config=cfg,
         )
 
         record = {
@@ -132,17 +147,24 @@ def run_drift_scenario(
         }
         window_records.append(record)
 
+    effective_onset = (
+        None
+        if scenario_name == "stable"
+        else (recurrence_period + 1 if scenario_name == "recurring" else drift_start_window)
+    )
+
     return {
         "scenario": scenario_name,
+        "experiment_paradigm": "synthetic_covariate_shift",
         "drift_type": drift_type,
-        "window_size": window_size,
+        "window_size": cfg.window_size,
         "total_windows": total_windows,
-        "drift_start_window": drift_start_window,
+        "drift_start_window": effective_onset,
         "drift_end_window": drift_end_window,
         "recurrence_period": recurrence_period,
         "thresholds": {
-            "psi_feature_threshold": psi_feature_threshold,
-            "drift_score_threshold": drift_score_threshold,
+            "psi_feature_threshold": cfg.psi_feature_threshold,
+            "drift_score_threshold": cfg.drift_score_threshold,
         },
         "windows": window_records,
     }
@@ -151,16 +173,22 @@ def run_drift_scenario(
 def run_all_scenarios(
     baseline_data: pd.DataFrame | None = None,
     output_dir: str = "evaluation/results",
-    random_seed: int = 42,
-    window_size: int = 500,
+    random_seed: int | None = None,
+    window_size: int | None = None,
     total_windows: int = 15,
+    *,
+    config: DriftConfig | Mapping[str, Any] | str | Path | None = None,
 ) -> dict[str, Any]:
     """
     Run all 4 controlled drift scenarios and persist trajectory output.
     """
+    cfg = load_drift_config(
+        config,
+        overrides={"window_size": window_size, "random_seed": random_seed},
+    )
     if baseline_data is None:
-        needed_rows = window_size * (total_windows + 2)
-        baseline_data = generate_baseline_dataset(n_samples=max(10000, needed_rows), seed=random_seed)
+        needed_rows = cfg.window_size * (total_windows + 2)
+        baseline_data = generate_baseline_dataset(n_samples=max(10000, needed_rows), seed=cfg.random_seed)
 
     scenarios = ["stable", "sudden", "gradual", "recurring"]
     all_results = {}
@@ -169,12 +197,13 @@ def run_all_scenarios(
         res = run_drift_scenario(
             scenario_name=sc,
             baseline_data=baseline_data,
-            window_size=window_size,
+            window_size=cfg.window_size,
             total_windows=total_windows,
             drift_start_window=6,
             drift_end_window=10,
             recurrence_period=3,
-            random_seed=random_seed,
+            random_seed=cfg.random_seed,
+            config=cfg,
         )
         all_results[sc] = res
 
@@ -190,6 +219,7 @@ def run_all_scenarios(
 
 
 def main():
+    cfg = load_drift_config()
     parser = argparse.ArgumentParser(
         description="Run controlled feature drift simulations for Adaptive Phishing Detection."
     )
@@ -203,8 +233,8 @@ def main():
     parser.add_argument(
         "--window-size",
         type=int,
-        default=500,
-        help="Number of samples per stream window.",
+        default=cfg.window_size,
+        help="Number of samples per stream window (defaults to config.yaml).",
     )
     parser.add_argument(
         "--total-windows",
@@ -215,14 +245,20 @@ def main():
     parser.add_argument(
         "--seed",
         type=int,
-        default=42,
-        help="Random seed for reproducibility.",
+        default=cfg.random_seed,
+        help="Random seed for reproducibility (defaults to config.yaml).",
     )
     parser.add_argument(
         "--output-dir",
         type=str,
         default="evaluation/results",
         help="Directory to save simulation results.",
+    )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="Optional path to YAML configuration file.",
     )
 
     args = parser.parse_args()
@@ -233,6 +269,7 @@ def main():
             random_seed=args.seed,
             window_size=args.window_size,
             total_windows=args.total_windows,
+            config=args.config,
         )
     else:
         needed_rows = args.window_size * (args.total_windows + 2)
@@ -243,6 +280,7 @@ def main():
             window_size=args.window_size,
             total_windows=args.total_windows,
             random_seed=args.seed,
+            config=args.config,
         )
         out_path = Path(args.output_dir)
         out_path.mkdir(parents=True, exist_ok=True)

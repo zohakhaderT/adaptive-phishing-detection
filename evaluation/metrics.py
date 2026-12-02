@@ -67,6 +67,9 @@ def calculate_drift_metrics(
     drift_scores_stable: list[float] = []
     drift_scores_drifted: list[float] = []
 
+    ordered_records = sorted(window_records, key=lambda r: int(r["window_id"]))
+    drifted_statuses = {"drifted", "transitioning", "recurring"}
+
     # 1. Identify distinct contiguous drift episodes
     episodes_raw: list[tuple[int, int]] = []
     if drift_episodes is not None:
@@ -76,10 +79,10 @@ def calculate_drift_metrics(
         start_w = None
         prev_w = None
 
-        for r in window_records:
-            w_id = r["window_id"]
+        for r in ordered_records:
+            w_id = int(r["window_id"])
             status = r.get("ground_truth_status", "stable")
-            is_drifted = status in {"drifted", "transitioning"}
+            is_drifted = status in drifted_statuses
 
             if is_drifted and not in_drift:
                 in_drift = True
@@ -94,7 +97,7 @@ def calculate_drift_metrics(
 
         # Fallback: if no episodes inferred from status, use drift_start_window
         if not episodes_raw and drift_start_window is not None:
-            max_w = max(r["window_id"] for r in window_records)
+            max_w = max(int(r["window_id"]) for r in ordered_records)
             if drift_start_window <= max_w:
                 episodes_raw.append((drift_start_window, max_w))
 
@@ -103,8 +106,8 @@ def calculate_drift_metrics(
         drift_start_window = episodes_raw[0][0]
 
     # 2. Confusion matrix and score tracking
-    for r in window_records:
-        w_id = r["window_id"]
+    for r in ordered_records:
+        w_id = int(r["window_id"])
         status = r.get("ground_truth_status", "stable")
         detected = bool(r.get("drift_detected", False))
         score = float(r.get("drift_score", 0.0))
@@ -112,7 +115,7 @@ def calculate_drift_metrics(
         for feat, psi_val in r.get("feature_psi", {}).items():
             all_feature_psi.setdefault(feat, []).append(float(psi_val))
 
-        is_drifted_window = status in {"drifted", "transitioning"}
+        is_drifted_window = status in drifted_statuses
 
         if is_drifted_window:
             drift_scores_drifted.append(score)
@@ -160,9 +163,9 @@ def calculate_drift_metrics(
 
     for ep_idx, (ep_start, ep_end) in enumerate(episodes_raw, start=1):
         ep_alerts = [
-            r["window_id"]
-            for r in window_records
-            if r.get("drift_detected", False) and ep_start <= r["window_id"] <= ep_end
+            int(r["window_id"])
+            for r in ordered_records
+            if r.get("drift_detected", False) and ep_start <= int(r["window_id"]) <= ep_end
         ]
         if ep_alerts:
             first_alert = ep_alerts[0]
@@ -241,6 +244,13 @@ def sweep_threshold_sensitivity(
     psi_thresholds: list[float] | None = None,
     drift_thresholds: list[float] | None = None,
     drift_start_window: int = 6,
+    *,
+    features: list[str] | None = None,
+    aggregation_method: str | None = None,
+    bins: int | None = None,
+    epsilon: float | None = None,
+    config: Any = None,
+    drift_episodes: list[tuple[int, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Evaluate detector sensitivity across a grid of PSI and aggregate thresholds.
@@ -282,6 +292,11 @@ def sweep_threshold_sensitivity(
                     window_id=w["window_id"],
                     psi_feature_threshold=psi_th,
                     drift_score_threshold=drift_th,
+                    features=features,
+                    aggregation_method=aggregation_method,
+                    bins=bins,
+                    epsilon=epsilon,
+                    config=config,
                 )
                 records.append({
                     "window_id": w["window_id"],
@@ -294,6 +309,7 @@ def sweep_threshold_sensitivity(
             metrics = calculate_drift_metrics(
                 window_records=records,
                 drift_start_window=drift_start_window,
+                drift_episodes=drift_episodes,
             )
 
             results.append({
@@ -302,6 +318,7 @@ def sweep_threshold_sensitivity(
                 "detection_rate": metrics["detection_rate"],
                 "false_alarm_rate": metrics["false_alarm_rate"],
                 "detection_delay": metrics["detection_delay"],
+                "mean_detection_delay": metrics["mean_detection_delay"],
                 "f1_score": metrics["f1_score"],
                 "precision": metrics["precision"],
             })

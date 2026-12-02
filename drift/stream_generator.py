@@ -8,10 +8,22 @@ Supports:
 4. Deterministic reproducibility using random seeds.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 import numpy as np
 import pandas as pd
+
+from drift.config import DriftConfig, load_drift_config
+from drift.schema import (
+    FEATURE_COLUMNS,
+    validate_dataframe_features,
+    validate_feature_list,
+)
+
+REQUIRED_WINDOW_KEYS: frozenset[str] = frozenset({"window_id", "start_index", "end_index", "data"})
+OPTIONAL_WINDOW_KEYS: frozenset[str] = frozenset({"drift_type", "shift_ratio", "drift_status"})
+ALLOWED_WINDOW_KEYS: frozenset[str] = REQUIRED_WINDOW_KEYS | OPTIONAL_WINDOW_KEYS
 
 
 def synthesize_feature_shift(
@@ -94,7 +106,7 @@ def synthesize_feature_shift(
 
 def generate_stream(
     data: pd.DataFrame,
-    window_size: int = 500,
+    window_size: int | None = None,
     drift_type: str = "none",
     drift_start_window: int = 5,
     drift_end_window: int | None = None,
@@ -102,8 +114,10 @@ def generate_stream(
     shifted_data: pd.DataFrame | None = None,
     features_to_shift: list[str] | None = None,
     shift_magnitude: float = 1.5,
-    random_seed: int = 42,
+    random_seed: int | None = None,
     shuffle_within_window: bool = False,
+    allow_shifted_replacement: bool = False,
+    config: DriftConfig | Mapping[str, Any] | str | Path | None = None,
 ) -> Iterator[dict[str, Any]]:
     """
     Generate sequential data stream windows with optional controlled drift injection.
@@ -112,8 +126,8 @@ def generate_stream(
     ----------
     data : pd.DataFrame
         Baseline reference / historical data stream.
-    window_size : int, default=500
-        Number of samples per stream window.
+    window_size : int | None, default=None
+        Number of samples per stream window. If None, uses `stream.window_size` from config.
     drift_type : str, default="none"
         Type of distribution shift to simulate:
         - "none": Stationary stream (baseline).
@@ -128,16 +142,22 @@ def generate_stream(
     recurrence_period : int, default=4
         Window cycle duration for recurring drift.
     shifted_data : pd.DataFrame | None, default=None
-        Alternative dataset representing the shifted distribution.
-        If None and drift is enabled, synthesizes feature shifts from data.
+        Independent dataset representing the shifted distribution.
+        If None and drift is enabled, synthesizes a row-aligned shifted copy from `data`.
     features_to_shift : list[str] | None, default=None
         Features to perturb when synthesizing feature shifts.
     shift_magnitude : float, default=1.5
         Magnitude of synthetic shift.
-    random_seed : int, default=42
-        Seed for reproducible sampling and perturbations.
+    random_seed : int | None, default=None
+        Seed for reproducible sampling and perturbations. If None, uses `project.random_seed` from config.
     shuffle_within_window : bool, default=False
         Whether to shuffle samples within each window.
+    allow_shifted_replacement : bool, default=False
+        When an independent `shifted_data` has fewer rows than needed across drifted windows,
+        raises a ValueError by default instead of silently cycling/duplicating rows. Set True
+        to opt into explicit seeded sampling with replacement.
+    config : DriftConfig | Mapping[str, Any] | str | Path | None, default=None
+        Optional Member 2 configuration object, mapping, or YAML path.
 
     Yields
     ------
@@ -149,13 +169,20 @@ def generate_stream(
         - data: pd.DataFrame of size <= window_size
         - drift_type: str (only when drift_type != "none")
         - shift_ratio: float (proportion of shifted samples in this window)
-        - drift_status: str ("stable", "transitioning", "drifted", "recurring")
+        - drift_status: str ("stable", "transitioning", "drifted")
     """
     if not isinstance(data, pd.DataFrame):
         raise TypeError("data must be a pandas DataFrame")
 
-    if window_size <= 0:
+    cfg = load_drift_config(config)
+    effective_window_size = cfg.window_size if window_size is None else window_size
+    effective_seed = cfg.random_seed if random_seed is None else random_seed
+
+    if isinstance(effective_window_size, bool) or not isinstance(effective_window_size, int) or effective_window_size <= 0:
         raise ValueError("window_size must be greater than zero")
+
+    if isinstance(effective_seed, bool) or not isinstance(effective_seed, int) or effective_seed < 0:
+        raise ValueError("random_seed must be a non-negative integer")
 
     valid_drift_types = {"none", "sudden", "gradual", "recurring"}
     if drift_type not in valid_drift_types:
@@ -178,41 +205,28 @@ def generate_stream(
 
     # If stationary baseline with no drift, preserve exact original behavior and keys
     if drift_type == "none":
-        for start in range(0, len(data), window_size):
-            window = data.iloc[start : start + window_size].copy()
+        for start in range(0, len(data), effective_window_size):
+            window = data.iloc[start : start + effective_window_size].copy()
             if shuffle_within_window:
-                rng = np.random.default_rng(random_seed + (start // window_size))
+                rng = np.random.default_rng(effective_seed + (start // effective_window_size))
                 window = window.sample(frac=1.0, random_state=rng).reset_index(drop=True)
             yield {
-                "window_id": (start // window_size) + 1,
+                "window_id": (start // effective_window_size) + 1,
                 "start_index": start,
                 "end_index": start + len(window) - 1,
                 "data": window,
             }
         return
 
-    # Prepare shifted distribution dataset if needed
-    if shifted_data is None:
-        shifted_source = synthesize_feature_shift(
-            data,
-            features_to_shift=features_to_shift,
-            shift_magnitude=shift_magnitude,
-            random_seed=random_seed,
-        )
-    else:
-        if not isinstance(shifted_data, pd.DataFrame) or shifted_data.empty:
-            raise ValueError("shifted_data must be a non-empty pandas DataFrame")
-        shifted_source = shifted_data.copy()
-
     total_rows = len(data)
     effective_end_window = drift_end_window if drift_end_window is not None else (drift_start_window + 4)
-    rng = np.random.default_rng(random_seed)
 
-    for start in range(0, total_rows, window_size):
-        window_id = (start // window_size) + 1
-        window_len = min(window_size, total_rows - start)
+    # Pre-compute the deterministic window schedule so shifted-data sufficiency is validated upfront.
+    schedule: list[tuple[int, int, int, float, str, int, int]] = []
+    for start in range(0, total_rows, effective_window_size):
+        window_id = (start // effective_window_size) + 1
+        window_len = min(effective_window_size, total_rows - start)
 
-        # Compute shift ratio and status based on drift type
         if drift_type == "sudden":
             if window_id < drift_start_window:
                 shift_ratio = 0.0
@@ -243,33 +257,85 @@ def generate_stream(
                 shift_ratio = 1.0
                 status = "drifted"
 
-        # Construct window samples according to shift_ratio mixture
         if shift_ratio == 0.0:
-            window = data.iloc[start : start + window_len].copy()
+            n_shifted = 0
+            n_base = window_len
         elif shift_ratio == 1.0:
-            shift_start = start % len(shifted_source)
-            if shift_start + window_len <= len(shifted_source):
-                window = shifted_source.iloc[shift_start : shift_start + window_len].copy()
-            else:
-                indices = [(shift_start + i) % len(shifted_source) for i in range(window_len)]
-                window = shifted_source.iloc[indices].copy()
+            n_shifted = window_len
+            n_base = 0
         else:
-            # Probabilistic mixture of baseline and shifted data
             n_shifted = int(np.round(shift_ratio * window_len))
             n_base = window_len - n_shifted
 
-            base_slice = data.iloc[start : start + n_base].copy()
-            shift_start = start % len(shifted_source)
-            if shift_start + n_shifted <= len(shifted_source):
-                shift_slice = shifted_source.iloc[shift_start : shift_start + n_shifted].copy()
-            else:
-                indices = [(shift_start + i) % len(shifted_source) for i in range(n_shifted)]
-                shift_slice = shifted_source.iloc[indices].copy()
+        schedule.append((start, window_id, window_len, shift_ratio, status, n_base, n_shifted))
 
-            window = pd.concat([base_slice, shift_slice], ignore_index=True)
+    # Prepare shifted distribution dataset.
+    if shifted_data is None:
+        row_aligned = True
+        shifted_source = synthesize_feature_shift(
+            data,
+            features_to_shift=features_to_shift,
+            shift_magnitude=shift_magnitude,
+            random_seed=effective_seed,
+        )
+    else:
+        row_aligned = False
+        if not isinstance(shifted_data, pd.DataFrame) or shifted_data.empty:
+            raise ValueError("shifted_data must be a non-empty pandas DataFrame")
+
+        missing_cols = [c for c in data.columns if c not in shifted_data.columns]
+        if missing_cols:
+            raise ValueError(f"shifted_data is missing required columns from data: {missing_cols}")
+
+        extra_cols = [c for c in shifted_data.columns if c not in data.columns]
+        if extra_cols:
+            raise ValueError(f"shifted_data contains unexpected columns not in data: {extra_cols}")
+
+        shifted_source = shifted_data[list(data.columns)].copy()
+        total_shifted_needed = sum(item[6] for item in schedule)
+        if not allow_shifted_replacement and len(shifted_source) < total_shifted_needed:
+            raise ValueError(
+                f"shifted_data has {len(shifted_source)} rows, which is fewer than the "
+                f"{total_shifted_needed} shifted rows required by this stream. "
+                f"Provide at least {total_shifted_needed} shifted rows or set allow_shifted_replacement=True."
+            )
+
+    rng = np.random.default_rng(effective_seed)
+    shifted_cursor = 0
+
+    for start, window_id, window_len, shift_ratio, status, n_base, n_shifted in schedule:
+        if n_shifted == 0:
+            window = data.iloc[start : start + window_len].copy()
+        elif row_aligned:
+            # Row-aligned shifted copy: baseline takes [start, start + n_base)
+            # and shifted takes the disjoint complement [start + n_base, start + window_len).
+            if n_base == 0:
+                window = shifted_source.iloc[start : start + window_len].copy()
+            else:
+                base_slice = data.iloc[start : start + n_base].copy()
+                shift_slice = shifted_source.iloc[start + n_base : start + window_len].copy()
+                window = pd.concat([base_slice, shift_slice], ignore_index=True)
+        else:
+            # Independently supplied shifted dataset: consume sequential disjoint slices
+            # (or explicit seeded sampling with replacement when opted in).
+            if allow_shifted_replacement:
+                sampled_idx = rng.choice(len(shifted_source), size=n_shifted, replace=True)
+                shift_slice = shifted_source.iloc[sampled_idx].copy()
+            else:
+                shift_slice = shifted_source.iloc[shifted_cursor : shifted_cursor + n_shifted].copy()
+                shifted_cursor += n_shifted
+
+            if n_base == 0:
+                window = shift_slice
+            else:
+                base_slice = data.iloc[start : start + n_base].copy()
+                window = pd.concat([base_slice, shift_slice], ignore_index=True)
 
         if shuffle_within_window:
-            window = window.sample(frac=1.0, random_state=rng.integers(0, 1_000_000)).reset_index(drop=True)
+            window = window.sample(
+                frac=1.0,
+                random_state=int(rng.integers(0, 1_000_000)),
+            ).reset_index(drop=True)
 
         yield {
             "window_id": window_id,
@@ -280,3 +346,112 @@ def generate_stream(
             "shift_ratio": round(float(shift_ratio), 4),
             "drift_status": status,
         }
+
+
+def window_to_adaptation_payload(
+    window: Mapping[str, Any],
+    *,
+    feature_columns: Sequence[str] | None = None,
+    urls: Sequence[str] | None = None,
+    labels: Sequence[Any] | pd.Series | None = None,
+    url_column: str = "url",
+    label_column: str = "label",
+    strict_features: bool = True,
+) -> dict[str, Any]:
+    """
+    Convert a Member 2 stream window into the adaptation-layer payload contract.
+
+    Preserves separation between model input `features` (DataFrame in canonical
+    feature order), optional `urls` (kept separate and never fabricated), and
+    optional `labels` (`None` for unlabeled streams).
+
+    Raises TypeError/ValueError for missing required fields, unknown window keys,
+    missing or unexpected feature dimensions, or mismatched auxiliary lengths.
+    """
+    if not isinstance(window, Mapping):
+        raise TypeError("window must be a dictionary/mapping produced by generate_stream.")
+
+    window_keys = set(window.keys())
+    unknown_keys = window_keys - ALLOWED_WINDOW_KEYS
+    if unknown_keys:
+        raise ValueError(f"Unknown stream window keys: {sorted(unknown_keys)}")
+
+    missing_keys = REQUIRED_WINDOW_KEYS - window_keys
+    if missing_keys:
+        raise ValueError(f"Missing required stream window fields: {sorted(missing_keys)}")
+
+    window_id = window["window_id"]
+    start_index = window["start_index"]
+    end_index = window["end_index"]
+    if isinstance(window_id, bool) or not isinstance(window_id, int) or window_id < 1:
+        raise ValueError("window['window_id'] must be an integer >= 1.")
+    if isinstance(start_index, bool) or not isinstance(start_index, int) or start_index < 0:
+        raise ValueError("window['start_index'] must be a non-negative integer.")
+    if isinstance(end_index, bool) or not isinstance(end_index, int) or end_index < start_index:
+        raise ValueError("window['end_index'] must be an integer >= start_index.")
+
+    df = window["data"]
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("window['data'] must be a pandas DataFrame.")
+    if df.empty:
+        raise ValueError("window['data'] must not be empty.")
+
+    if feature_columns is not None:
+        target_features = validate_feature_list(feature_columns, allow_custom_subset=True)
+    else:
+        target_features = list(FEATURE_COLUMNS)
+
+    validate_dataframe_features(
+        df,
+        expected_features=target_features,
+        strict_unexpected=strict_features,
+        ignored_columns=(url_column, label_column),
+    )
+
+    features_df = df[target_features].copy()
+    if features_df.shape[1] != len(target_features):
+        raise ValueError(
+            f"Feature dimension mismatch: expected {len(target_features)}, got {features_df.shape[1]}."
+        )
+    for col in target_features:
+        if not pd.api.types.is_numeric_dtype(features_df[col]):
+            try:
+                features_df[col] = pd.to_numeric(features_df[col], errors="raise")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Feature column '{col}' contains non-numeric values.") from exc
+
+    if urls is not None:
+        resolved_urls = list(urls)
+        if len(resolved_urls) != len(df):
+            raise ValueError(
+                f"urls length ({len(resolved_urls)}) does not match window rows ({len(df)})."
+            )
+    elif url_column in df.columns:
+        resolved_urls = df[url_column].tolist()
+    else:
+        resolved_urls = None
+
+    if labels is not None:
+        if len(labels) != len(df):
+            raise ValueError(
+                f"labels length ({len(labels)}) does not match window rows ({len(df)})."
+            )
+        resolved_labels = (
+            labels.copy() if isinstance(labels, pd.Series) else pd.Series(list(labels), index=features_df.index)
+        )
+    elif label_column in df.columns:
+        resolved_labels = df[label_column].copy()
+    else:
+        resolved_labels = None
+
+    return {
+        "window_id": window_id,
+        "start_index": start_index,
+        "end_index": end_index,
+        "features": features_df,
+        "urls": resolved_urls,
+        "labels": resolved_labels,
+        "drift_type": window.get("drift_type", "none"),
+        "shift_ratio": float(window.get("shift_ratio", 0.0)),
+        "drift_status": window.get("drift_status", "stable"),
+    }

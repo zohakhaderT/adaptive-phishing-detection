@@ -2,11 +2,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from drift.config import DriftConfig, load_drift_config
 from drift.drift_detector import (
     FEATURE_COLUMNS,
     _feature_psi,
     detect_drift,
 )
+from drift.stream_generator import generate_stream
 
 
 BINARY_FEATURES = {
@@ -339,3 +341,142 @@ def test_input_validations():
     # Empty custom features list
     with pytest.raises(ValueError, match="features list must not be empty"):
         detect_drift(ref, cur, window_id=1, features=[])
+
+
+def test_config_yaml_values_change_runtime_behavior(tmp_path):
+    """Verify YAML/injected config values directly control detect_drift behavior (F-15)."""
+    reference = make_features(rows=500, seed=42)
+    current = reference.copy()
+    # Controlled moderate shift on 4 features -> PSI around ~0.3-1.0, fraction_shifted = 4/16 = 0.25
+    for col in ["url_length", "hostname_length", "path_length", "query_length"]:
+        current[col] = current[col] + 15
+
+    # Strict threshold in YAML flags drift; relaxed threshold does not
+    strict_yaml = tmp_path / "strict.yaml"
+    strict_yaml.write_text(
+        "\n".join([
+            "project:",
+            "  random_seed: 42",
+            "stream:",
+            "  window_size: 250",
+            "drift:",
+            "  enabled: true",
+            "  psi_feature_threshold: 0.05",
+            "  drift_score_threshold: 0.20",
+            "  bins: 10",
+            "  epsilon: 1.0e-6",
+            "  aggregation_method: fraction_shifted",
+        ]),
+        encoding="utf-8",
+    )
+    relaxed_yaml = tmp_path / "relaxed.yaml"
+    relaxed_yaml.write_text(
+        "\n".join([
+            "project:",
+            "  random_seed: 42",
+            "stream:",
+            "  window_size: 250",
+            "drift:",
+            "  enabled: true",
+            "  psi_feature_threshold: 5.0",
+            "  drift_score_threshold: 0.25",
+            "  bins: 10",
+            "  epsilon: 1.0e-6",
+            "  aggregation_method: fraction_shifted",
+        ]),
+        encoding="utf-8",
+    )
+
+    res_strict = detect_drift(reference, current, window_id=1, config=strict_yaml)
+    res_relaxed = detect_drift(reference, current, window_id=1, config=relaxed_yaml)
+
+    assert res_strict["drift_detected"] is True
+    assert res_relaxed["drift_detected"] is False
+    assert res_strict["thresholds"]["psi_feature_threshold"] == 0.05
+    assert res_relaxed["thresholds"]["psi_feature_threshold"] == 5.0
+
+    # Disabled detector returns drift_detected=False even on extreme shift
+    extreme = reference.copy()
+    for col in FEATURE_COLUMNS:
+        extreme[col] = extreme[col] + 1000
+    res_disabled = detect_drift(
+        reference,
+        extreme,
+        window_id=1,
+        config={"drift": {"enabled": False}},
+    )
+    assert res_disabled["enabled"] is False
+    assert res_disabled["drift_detected"] is False
+    assert res_disabled["drift_score"] == 0.0
+
+    # Aggregation method and bins/epsilon from config
+    res_max = detect_drift(
+        reference,
+        current,
+        window_id=1,
+        config={"drift": {"aggregation_method": "max", "bins": 5, "epsilon": 1.0e-4}},
+    )
+    assert res_max["aggregation_method"] == "max"
+    assert res_max["drift_score"] == res_max["max_psi"]
+
+    # Explicit arguments override config values
+    res_override = detect_drift(
+        reference,
+        current,
+        window_id=1,
+        psi_feature_threshold=0.05,
+        drift_score_threshold=0.20,
+        config=relaxed_yaml,
+    )
+    assert res_override["drift_detected"] is True
+
+
+def test_config_validation_and_consistent_window_size(tmp_path):
+    """Verify invalid YAML or config ranges raise clear errors and window_size stays aligned."""
+    bad_yaml = tmp_path / "malformed.yaml"
+    bad_yaml.write_text("drift:\n  enabled: [unclosed\n", encoding="utf-8")
+    with pytest.raises(Exception):
+        load_drift_config(bad_yaml)
+
+    with pytest.raises(FileNotFoundError):
+        load_drift_config(tmp_path / "does_not_exist.yaml")
+
+    with pytest.raises(ValueError, match="bins"):
+        load_drift_config({"drift": {"bins": 1}})
+
+    with pytest.raises(TypeError, match="boolean"):
+        load_drift_config({"drift": {"enabled": "yes"}})
+
+    with pytest.raises(ValueError, match="window_size"):
+        load_drift_config({"stream": {"window_size": 0}})
+
+    cfg_path = tmp_path / "shared.yaml"
+    cfg_path.write_text("stream:\n  window_size: 120\ndrift:\n  enabled: true\n", encoding="utf-8")
+    cfg = load_drift_config(cfg_path)
+    df = make_features(rows=360, seed=5)
+    windows = list(generate_stream(df, config=cfg))
+    assert [len(w["data"]) for w in windows] == [120, 120, 120]
+    res = detect_drift(df.iloc[:120], windows[1]["data"], window_id=2, config=cfg)
+    assert res["drift_detected"] is False
+
+
+def test_canonical_feature_order_and_metadata_exclusion():
+    """Verify PSI uses exact canonical feature order and excludes labels and metadata."""
+    ref = make_features(rows=300, seed=1)
+    cur = ref.copy()
+    ref["label"] = 0
+    cur["label"] = 1
+    ref["source_row_id"] = np.arange(300)
+    cur["source_row_id"] = np.arange(1000, 1300)
+
+    res = detect_drift(ref, cur, window_id=1)
+    assert list(res["feature_psi"].keys()) == FEATURE_COLUMNS
+    assert "label" not in res["feature_psi"]
+    assert "source_row_id" not in res["feature_psi"]
+    assert res["drift_score"] == 0.0
+
+    # Explicitly attempting to monitor label or source_row_id must fail
+    with pytest.raises(ValueError, match="Non-feature column"):
+        detect_drift(ref, cur, window_id=1, features=["url_length", "source_row_id"])
+    with pytest.raises(ValueError, match="Non-feature column"):
+        detect_drift(ref, cur, window_id=1, features=["url_length", "label"])
