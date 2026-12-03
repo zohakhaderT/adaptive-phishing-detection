@@ -348,14 +348,14 @@ def parse_args(argv=None):
     ap.add_argument("--strategy", default="all", choices=["static", "periodic", "adaptive", "all"])
     d = Config()
     for f in ("data", "model", "feature_columns", "label_col", "detector", "adaptation", "out_dir",
-              "log_predictions", "publish", "drift_kind", "stream","split_indices", "split_variant"):
+              "log_predictions", "publish", "drift_kind", "stream", "split_indices", "split_variant"):
         ap.add_argument("--" + f.replace("_", "-"), default=getattr(d, f))
     for f in ("phishing_label", "window_size", "n_windows", "drift_start", "seed",
               "retrain_every", "retrain_lookback", "min_labels"):
         ap.add_argument("--" + f.replace("_", "-"), type=int, default=getattr(d, f))
     for f in ("severity", "label_budget"):
         ap.add_argument("--" + f.replace("_", "-"), type=float, default=getattr(d, f))
-        ap.add_argument("--allow-leaky-stream", action="store_true", dest="allow_leaky_stream",
+    ap.add_argument("--allow-leaky-stream", action="store_true", dest="allow_leaky_stream",
                     help="do NOT restrict the stream to held-out rows (not for the presentation)")
     return ap.parse_args(argv)
 

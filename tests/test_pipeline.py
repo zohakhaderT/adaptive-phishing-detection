@@ -178,3 +178,8 @@ def test_stream_contains_only_heldout_rows(tmp_path, stream):
     train_ids = set(range(0, 100))
     assert len(used) == 200
     assert not (set(used.tolist()) & train_ids)
+
+def test_cli_parses_and_allow_leaky_stream_flag_defaults_off():
+    assert mp.parse_args(["--demo"]).allow_leaky_stream is False
+    assert mp.parse_args(["--demo", "--allow-leaky-stream"]).allow_leaky_stream is True
+    assert mp.parse_args(["--split-variant", "baseline"]).split_variant == "baseline"
