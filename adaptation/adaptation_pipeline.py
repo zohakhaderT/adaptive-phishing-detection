@@ -15,16 +15,26 @@ Supports:
 
 import math
 import time
+import warnings
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .config import AdaptationConfig, DEFAULT_CONFIG
-from .feature_adapter import extract_sample_features, resolve_feature_columns
+from .config import AdaptationConfig, load_config_from_yaml
+from .feature_adapter import (
+    extract_sample_features,
+    resolve_feature_columns,
+    samples_to_dataframe,
+)
 from .model_updater import ModelUpdater
 from .replay_buffer import ReplayBuffer
-from .sample_selector import deduplicate_valid_samples, select_confident_pseudo_labels
-from .verification import separate_verified_samples, validate_label
+from .sample_selector import (
+    compute_class_probabilities,
+    deduplicate_valid_samples,
+    select_confident_pseudo_labels,
+)
+from .verification import LABEL_PHISHING, separate_verified_samples, validate_label
 
 
 def _is_missing_label(val: Any) -> bool:
@@ -45,7 +55,11 @@ class AdaptationPipeline:
         replay_buffer: Optional[ReplayBuffer] = None,
         trainer: Optional[Callable[..., Any]] = None,
     ):
-        self.config = config or AdaptationConfig()
+        self.config = config if config is not None else load_config_from_yaml()
+        if float(self.config.confidence_threshold) < 0.85:
+            raise ValueError(
+                f"Pseudo-label confidence_threshold must be >= 0.85, got {self.config.confidence_threshold}"
+            )
         self.model_updater = model_updater or ModelUpdater(
             model_storage_dir=self.config.model_storage_dir,
             extra_trees=self.config.extra_trees,
@@ -57,7 +71,23 @@ class AdaptationPipeline:
             allow_pseudo_labels=self.config.allow_pseudo_labels_in_replay,
         )
         self.trainer = trainer
+        if self.replay_buffer.storage_path:
+            # Restore bounded experience across process restarts; malformed persisted
+            # state is surfaced instead of silently starting with an empty buffer.
+            self.replay_buffer.load()
         self.unverified_review_queue: List[Dict[str, Any]] = []
+
+    def _commit_replay_samples(self, samples: List[Dict[str, Any]]) -> int:
+        """Add and persist replay samples as one rollback-capable operation."""
+        snapshot = self.replay_buffer.snapshot_state()
+        try:
+            added = self.replay_buffer.add_samples(samples)
+            if self.replay_buffer.storage_path:
+                self.replay_buffer.save()
+            return added
+        except Exception:
+            self.replay_buffer.restore_state(snapshot)
+            raise
 
     def _build_result(
         self,
@@ -76,6 +106,8 @@ class AdaptationPipeline:
         accepted_verified_labels: int = 0,
         rejected_uncertain_samples: int = 0,
         selected_samples: int = 0,
+        label_mode: Optional[str] = None,
+        evaluation_accuracy: Optional[float] = None,
         reason: str = "",
         error: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -95,6 +127,8 @@ class AdaptationPipeline:
             "adaptation_seconds": elapsed,
             "window_id": window_id,
             "drift_detected": drift_detected,
+            "label_mode": label_mode or self.config.label_mode,
+            "evaluation_accuracy": evaluation_accuracy,
             "accepted_pseudo_labels": accepted_pseudo_labels,
             "accepted_verified_labels": accepted_verified_labels,
             "rejected_uncertain_samples": rejected_uncertain_samples,
@@ -115,14 +149,67 @@ class AdaptationPipeline:
         return False
 
     @staticmethod
-    def _extract_feature_rows(features: Any) -> List[Any]:
-        if hasattr(features, "to_numpy"):
-            return features.to_numpy(dtype=float).tolist()
-        if isinstance(features, np.ndarray):
-            return features.tolist()
-        if isinstance(features, list):
-            return features
-        raise ValueError(f"Unsupported features container in window_data: {type(features).__name__}")
+    def _extract_feature_rows(
+        features: Any,
+        feature_columns: Sequence[str],
+        declared_columns: Optional[Sequence[str]] = None,
+    ) -> List[Any]:
+        expected = list(feature_columns)
+        if hasattr(features, "columns") and hasattr(features, "reindex"):
+            actual = list(features.columns)
+            if len(actual) != len(set(actual)):
+                raise ValueError(f"Feature DataFrame contains duplicate columns: {actual}")
+            missing = [col for col in expected if col not in actual]
+            if missing:
+                raise ValueError(
+                    f"Feature DataFrame is missing required columns {missing}; expected {expected}."
+                )
+            extra = [col for col in actual if col not in expected]
+            if extra:
+                warnings.warn(
+                    f"Ignoring unexpected extra feature columns: {extra}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            return features.reindex(columns=expected).to_numpy(dtype=float).tolist()
+        if isinstance(features, np.ndarray) or isinstance(features, list):
+            rows = features.tolist() if isinstance(features, np.ndarray) else features
+            if declared_columns is not None:
+                actual = list(declared_columns)
+                if len(actual) != len(set(actual)):
+                    raise ValueError(f"Declared feature_columns contains duplicates: {actual}")
+                missing = [col for col in expected if col not in actual]
+                if missing:
+                    raise ValueError(
+                        f"Declared feature_columns missing required columns {missing}; expected {expected}."
+                    )
+                extra = [col for col in actual if col not in expected]
+                if extra:
+                    warnings.warn(
+                        f"Ignoring unexpected extra declared feature columns: {extra}",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                if actual != expected:
+                    indices = [actual.index(col) for col in expected]
+                    rows = [
+                        [row[i] for i in indices] if not isinstance(row, dict) else row
+                        for row in rows
+                    ]
+            return rows
+        raise ValueError(
+            f"Unsupported features container in window_data: {type(features).__name__}"
+        )
+
+    @staticmethod
+    def _validate_window_payload(window_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Require canonical payload keys (window_id, features, urls, labels)."""
+        if "data" in window_data:
+            raise ValueError(
+                "Unsupported window_data key 'data': pass canonical payload keys "
+                "('window_id', 'features', 'urls', 'labels') instead."
+            )
+        return window_data
 
     def _prepare_incoming_records(
         self,
@@ -133,11 +220,21 @@ class AdaptationPipeline:
         if "labeled_samples" in window_data and window_data.get("urls") is None and window_data.get("features") is None:
             labeled = list(window_data.get("labeled_samples") or [])
             verified, unverified = separate_verified_samples(labeled)
+            normalized_unlabeled: List[Dict[str, Any]] = []
             for rec in verified:
+                rec.setdefault("window_id", window_data.get("window_id"))
                 if "features" not in rec or rec["features"] is None:
                     rec["features"] = extract_sample_features(rec, feature_columns)
+                else:
+                    rec["features"] = extract_sample_features(rec, feature_columns)
+                rec["feature_columns"] = list(feature_columns)
+            for rec in unverified:
+                rec.setdefault("window_id", window_data.get("window_id"))
+                if rec.get("url") or rec.get("features") is not None:
+                    rec["features"] = extract_sample_features(rec, feature_columns)
                     rec["feature_columns"] = list(feature_columns)
-            return verified, unverified
+                    normalized_unlabeled.append(rec)
+            return verified, normalized_unlabeled
 
         urls = window_data.get("urls")
         features = window_data.get("features")
@@ -147,13 +244,22 @@ class AdaptationPipeline:
         if urls is not None and not isinstance(urls, (list, tuple)):
             raise ValueError("window_data['urls'] must be a list or tuple when provided.")
 
-        feat_rows = self._extract_feature_rows(features) if features is not None else None
+        feat_rows = (
+            self._extract_feature_rows(
+                features,
+                feature_columns,
+                declared_columns=window_data.get("feature_columns"),
+            )
+            if features is not None else None
+        )
         if urls is not None and feat_rows is not None and len(urls) != len(feat_rows):
             raise ValueError("Number of URLs must match number of feature rows.")
 
         n_rows = len(urls) if urls is not None else (len(feat_rows) if feat_rows is not None else 0)
         if n_rows == 0:
-            return [], []
+            raise ValueError(
+                "window_data must contain at least one URL, feature row, or sample record."
+            )
 
         if labels is not None:
             label_seq = list(labels)
@@ -235,14 +341,56 @@ class AdaptationPipeline:
 
         try:
             feature_columns = resolve_feature_columns(active_model)
+            normalized_window = self._validate_window_payload(window_data)
             verified_new, unlabeled_raw = self._prepare_incoming_records(
-                window_data, feature_columns
+                normalized_window, feature_columns
             )
             verified_new = deduplicate_valid_samples(verified_new)
             for item in verified_new:
                 if "features" not in item or item["features"] is None:
                     item["features"] = extract_sample_features(item, feature_columns)
                     item["feature_columns"] = list(feature_columns)
+
+            if self.config.label_mode == "verified":
+                eval_acc: Optional[float] = None
+                has_predictor = predict_proba is not None or (
+                    active_model is not None and hasattr(active_model, "predict_proba")
+                )
+                if verified_new and has_predictor:
+                    p_legit, p_phish = compute_class_probabilities(
+                        verified_new,
+                        pipeline=active_model,
+                        predict_proba=predict_proba,
+                        feature_columns=feature_columns,
+                    )
+                    preds = [1 if float(p1) >= float(p0) else 0 for p0, p1 in zip(p_legit, p_phish)]
+                    truths = [int(s["label"]) for s in verified_new]
+                    eval_acc = float(sum(p == y for p, y in zip(preds, truths)) / len(truths))
+                return self._build_result(
+                    status="skipped",
+                    model=active_model,
+                    model_version=current_version,
+                    previous_version=current_version,
+                    samples_used=0,
+                    new_samples_used=0,
+                    replay_samples_used=0,
+                    start_time=start_time,
+                    window_id=window_id,
+                    drift_detected=True,
+                    label_mode="verified",
+                    evaluation_accuracy=eval_acc,
+                    accepted_verified_labels=len(verified_new),
+                    selected_samples=len(verified_new) + len(unlabeled_raw),
+                    reason=(
+                        "label_mode='verified' uses ground-truth labels for evaluation only; "
+                        "model training is disabled."
+                    ),
+                )
+
+            if verified_new:
+                raise ValueError(
+                    "label_mode='pseudo' rejects supplied ground-truth labels; pass labels=None."
+                )
 
             accepted_pseudo: List[Dict[str, Any]] = []
             rejected_uncertain: List[Dict[str, Any]] = []
@@ -252,34 +400,37 @@ class AdaptationPipeline:
                     active_model is not None and hasattr(active_model, "predict_proba")
                 )
                 if not has_predictor:
-                    if not verified_new:
-                        return self._build_result(
-                            status="skipped",
-                            model=active_model,
-                            model_version=current_version,
-                            previous_version=current_version,
-                            samples_used=0,
-                            new_samples_used=0,
-                            replay_samples_used=0,
-                            start_time=start_time,
-                            window_id=window_id,
-                            drift_detected=True,
-                            reason=(
-                                "Label-free window received without a predictor "
-                                "(pipeline.predict_proba or predict_proba)."
-                            ),
-                        )
-                else:
-                    accepted_pseudo, rejected_uncertain = select_confident_pseudo_labels(
-                        unlabeled_raw,
-                        pipeline=active_model,
-                        predict_proba=predict_proba,
-                        confidence_threshold=self.config.confidence_threshold,
-                        feature_columns=feature_columns,
+                    return self._build_result(
+                        status="skipped",
+                        model=active_model,
+                        model_version=current_version,
+                        previous_version=current_version,
+                        samples_used=0,
+                        new_samples_used=0,
+                        replay_samples_used=0,
+                        start_time=start_time,
+                        window_id=window_id,
+                        drift_detected=True,
+                        label_mode="pseudo",
+                        reason=(
+                            "Label-free window received without a predictor "
+                            "(pipeline.predict_proba or predict_proba)."
+                        ),
                     )
-                    self.unverified_review_queue.extend(rejected_uncertain)
+                accepted_pseudo, rejected_uncertain = select_confident_pseudo_labels(
+                    unlabeled_raw,
+                    pipeline=active_model,
+                    predict_proba=predict_proba,
+                    confidence_threshold=self.config.confidence_threshold,
+                    feature_columns=feature_columns,
+                )
+                self.unverified_review_queue.extend(rejected_uncertain)
+                self.unverified_review_queue = self.unverified_review_queue[
+                    -self.config.max_review_queue_size:
+                ]
 
-            accepted_new = verified_new + accepted_pseudo
+            effective_label_mode = self.config.label_mode
+            accepted_new = accepted_pseudo
             selected_count = len(accepted_new) + len(rejected_uncertain)
 
             if len(accepted_new) < self.config.min_new_samples_for_update:
@@ -294,8 +445,9 @@ class AdaptationPipeline:
                     start_time=start_time,
                     window_id=window_id,
                     drift_detected=True,
+                    label_mode=effective_label_mode,
                     accepted_pseudo_labels=len(accepted_pseudo),
-                    accepted_verified_labels=len(verified_new),
+                    accepted_verified_labels=0,
                     rejected_uncertain_samples=len(rejected_uncertain),
                     selected_samples=selected_count,
                     reason=(
@@ -304,7 +456,7 @@ class AdaptationPipeline:
                     ),
                 )
 
-            # Retrieve historical replay samples BEFORE adding current-window samples
+            # Retrieve historical replay samples BEFORE staging current-window samples
             # to keep incoming and replay pools strictly separate.
             incoming_urls = {
                 s["url"] for s in accepted_new if isinstance(s.get("url"), str)
@@ -317,9 +469,6 @@ class AdaptationPipeline:
 
             total_candidates = len(accepted_new) + len(replay_samples)
             if total_candidates < self.config.min_samples_for_update:
-                # Retain verified ground-truth samples in replay for future windows
-                if verified_new:
-                    self.replay_buffer.add_samples(verified_new)
                 return self._build_result(
                     status="skipped",
                     model=active_model,
@@ -331,8 +480,9 @@ class AdaptationPipeline:
                     start_time=start_time,
                     window_id=window_id,
                     drift_detected=True,
+                    label_mode=effective_label_mode,
                     accepted_pseudo_labels=len(accepted_pseudo),
-                    accepted_verified_labels=len(verified_new),
+                    accepted_verified_labels=0,
                     rejected_uncertain_samples=len(rejected_uncertain),
                     selected_samples=selected_count,
                     reason=(
@@ -341,7 +491,15 @@ class AdaptationPipeline:
                     ),
                 )
 
-            update_res = self.model_updater.update(
+            updater_snapshot = {
+                "model": self.model_updater.model,
+                "current_version": self.model_updater.current_version,
+                "version_counter": self.model_updater.version_counter,
+                "sample_counts": dict(self.model_updater.sample_counts),
+            }
+            replay_snapshot = self.replay_buffer.snapshot_state()
+
+            staged_model = self.model_updater.prepare_update(
                 new_samples=accepted_new,
                 replay_samples=replay_samples,
                 current_model=active_model,
@@ -351,57 +509,79 @@ class AdaptationPipeline:
                 current_version=current_version,
             )
 
-            if update_res["success"]:
-                updated_model = update_res["model"]
-                try:
-                    setattr(updated_model, "model_version", update_res["current_version"])
-                except Exception:
-                    pass
-
-                # Admit accepted incoming samples into replay AFTER training on prior replay
-                self.replay_buffer.add_samples(accepted_new)
-                if self.replay_buffer.storage_path:
-                    self.replay_buffer.save()
-
+            if not staged_model["success"]:
                 return self._build_result(
-                    status="performed",
-                    model=updated_model,
-                    model_version=update_res["current_version"],
-                    previous_version=update_res["previous_version"],
-                    samples_used=update_res["samples_used"],
-                    new_samples_used=update_res["new_samples_used"],
-                    replay_samples_used=update_res["replay_samples_used"],
+                    status=staged_model["status"],
+                    model=active_model,
+                    model_version=current_version,
+                    previous_version=current_version,
+                    samples_used=0,
+                    new_samples_used=0,
+                    replay_samples_used=0,
                     start_time=start_time,
                     window_id=window_id,
                     drift_detected=True,
+                    label_mode=effective_label_mode,
                     accepted_pseudo_labels=len(accepted_pseudo),
-                    accepted_verified_labels=len(verified_new),
+                    accepted_verified_labels=0,
                     rejected_uncertain_samples=len(rejected_uncertain),
                     selected_samples=selected_count,
-                    reason=update_res["reason"],
+                    reason=staged_model["reason"],
+                    error=staged_model["error"],
                 )
 
-            # Update either skipped (e.g. single class) or failed safely
-            if verified_new and update_res["status"] == "skipped":
-                self.replay_buffer.add_samples(verified_new)
+            staged_replay: Optional[Tuple[str, Path]] = None
+            committed_model_path = ""
+            try:
+                self.replay_buffer.add_samples(accepted_new)
+                if self.replay_buffer.storage_path:
+                    staged_replay = self.replay_buffer.stage_save()
+            except Exception:
+                self.replay_buffer.restore_state(replay_snapshot)
+                self.replay_buffer.abort_staged_save(staged_replay)
+                self.model_updater.abort_staged_update(staged_model)
+                raise
+
+            try:
+                commit_res = self.model_updater.commit_staged_update(staged_model)
+                committed_model_path = commit_res.get("model_path") or ""
+                if staged_replay is not None:
+                    self.replay_buffer.commit_staged_save(*staged_replay)
+                    staged_replay = None
+                updated_model = commit_res["model"]
+                try:
+                    setattr(updated_model, "model_version", commit_res["current_version"])
+                except Exception:
+                    pass
+            except Exception:
+                self.model_updater.model = updater_snapshot["model"]
+                self.model_updater.current_version = updater_snapshot["current_version"]
+                self.model_updater.version_counter = updater_snapshot["version_counter"]
+                self.model_updater.sample_counts = updater_snapshot["sample_counts"]
+                if committed_model_path:
+                    Path(committed_model_path).unlink(missing_ok=True)
+                self.model_updater.abort_staged_update(staged_model)
+                self.replay_buffer.abort_staged_save(staged_replay)
+                self.replay_buffer.restore_state(replay_snapshot)
+                raise
 
             return self._build_result(
-                status=update_res["status"],
-                model=active_model,
-                model_version=current_version,
-                previous_version=current_version,
-                samples_used=0,
-                new_samples_used=0,
-                replay_samples_used=0,
+                status="performed",
+                model=updated_model,
+                model_version=commit_res["current_version"],
+                previous_version=commit_res["previous_version"],
+                samples_used=commit_res["samples_used"],
+                new_samples_used=commit_res["new_samples_used"],
+                replay_samples_used=commit_res["replay_samples_used"],
                 start_time=start_time,
                 window_id=window_id,
                 drift_detected=True,
+                label_mode=effective_label_mode,
                 accepted_pseudo_labels=len(accepted_pseudo),
-                accepted_verified_labels=len(verified_new),
+                accepted_verified_labels=0,
                 rejected_uncertain_samples=len(rejected_uncertain),
                 selected_samples=selected_count,
-                reason=update_res["reason"],
-                error=update_res["error"],
+                reason=commit_res["reason"],
             )
         except Exception as exc:
             return self._build_result(

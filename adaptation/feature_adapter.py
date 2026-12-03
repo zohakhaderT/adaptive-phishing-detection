@@ -62,9 +62,14 @@ def normalize_feature_vector(
     cols = list(feature_columns) if feature_columns is not None else list(FEATURE_COLUMNS)
 
     if isinstance(features, dict):
+        actual = list(features.keys())
         missing = [c for c in cols if c not in features]
-        if missing:
-            raise ValueError(f"Feature dict missing required columns: {missing}")
+        extra = [c for c in actual if c not in cols]
+        if missing or extra or len(actual) != len(set(actual)):
+            raise ValueError(
+                "Feature dict keys must match the model feature schema exactly; "
+                f"missing={missing}, extra={extra}."
+            )
         return [float(features[c]) for c in cols]
 
     if isinstance(features, pd.Series):
