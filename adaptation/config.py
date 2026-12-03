@@ -9,6 +9,10 @@ from typing import List, Optional
 class AdaptationConfig:
     """Central configuration parameters for drift-triggered adaptation."""
 
+    # Explicit label policy: "pseudo" (confidence-filtered pseudo-labels when labels=None)
+    # or "verified" (requires ground-truth {0, 1} labels; never pseudo-labels).
+    label_mode: str = "pseudo"
+
     # Minimum confidence max(P(legit), P(phish)) required to accept a pseudo-label
     # when labels=None. Must be strictly in (0.5, 1.0].
     confidence_threshold: float = 0.85
@@ -54,7 +58,14 @@ class AdaptationConfig:
 
     random_seed: int = 42
 
+    # Bound the in-memory queue of uncertain samples awaiting human review.
+    max_review_queue_size: int = 1000
+
     def __post_init__(self) -> None:
+        if self.label_mode not in ("pseudo", "verified"):
+            raise ValueError(
+                f"label_mode must be 'pseudo' or 'verified', got {self.label_mode!r}"
+            )
         if not (0.5 < float(self.confidence_threshold) <= 1.0):
             raise ValueError(
                 f"confidence_threshold must be in (0.5, 1.0], got {self.confidence_threshold}"
@@ -75,29 +86,95 @@ class AdaptationConfig:
             raise ValueError("min_samples_for_update must be >= 2")
         if self.extra_trees < 1:
             raise ValueError("extra_trees must be >= 1")
+        if self.max_review_queue_size < 1:
+            raise ValueError("max_review_queue_size must be >= 1")
 
 
 def load_config_from_yaml(yaml_path: str = "config.yaml") -> AdaptationConfig:
-    """Create an AdaptationConfig, reading replay.buffer_size from config.yaml if present."""
-    cfg = AdaptationConfig()
+    """Load supported adaptation settings from the project's YAML configuration.
+
+    Missing files retain dataclass defaults. Invalid YAML or invalid configured
+    values raise a clear error instead of silently reverting to defaults.
+    """
     path = Path(yaml_path)
+    cfg = AdaptationConfig()
     if not path.exists():
         return cfg
 
     try:
         import yaml
+    except ImportError as exc:
+        raise RuntimeError("PyYAML is required to load config.yaml") from exc
 
+    try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        if isinstance(raw, dict):
-            replay_cfg = raw.get("replay") or {}
-            if isinstance(replay_cfg, dict) and "buffer_size" in replay_cfg:
-                cfg.replay_buffer_capacity = int(replay_cfg["buffer_size"])
-            proj_cfg = raw.get("project") or {}
-            if isinstance(proj_cfg, dict) and "random_seed" in proj_cfg:
-                cfg.random_seed = int(proj_cfg["random_seed"])
-    except Exception:
-        pass
+    except Exception as exc:
+        raise ValueError(f"Unable to parse configuration file {path}: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise ValueError(f"Configuration file {path} must contain a YAML mapping.")
+
+    project_cfg = raw.get("project") or {}
+    adaptation_cfg = raw.get("adaptation") or {}
+    replay_cfg = raw.get("replay") or {}
+    for section_name, section in (
+        ("project", project_cfg),
+        ("adaptation", adaptation_cfg),
+        ("replay", replay_cfg),
+    ):
+        if not isinstance(section, dict):
+            raise ValueError(f"Configuration section '{section_name}' must be a mapping.")
+
+    if "random_seed" in project_cfg:
+        cfg.random_seed = int(project_cfg["random_seed"])
+
+    # Explicit adaptation keys map directly to AdaptationConfig fields.
+    supported = set(cfg.__dataclass_fields__)
+    for key, value in adaptation_cfg.items():
+        if key in supported:
+            setattr(cfg, key, value)
+
+    if "buffer_size" in replay_cfg:
+        cfg.replay_buffer_capacity = int(replay_cfg["buffer_size"])
+    elif "capacity" in replay_cfg:
+        cfg.replay_buffer_capacity = int(replay_cfg["capacity"])
+    if "storage_path" in replay_cfg:
+        cfg.replay_buffer_path = str(replay_cfg["storage_path"])
+    if "allow_pseudo_labels" in replay_cfg:
+        cfg.allow_pseudo_labels_in_replay = bool(replay_cfg["allow_pseudo_labels"])
+
+    # Normalize YAML scalar types before dataclass validation.
+    float_fields = ("confidence_threshold",)
+    int_fields = (
+        "replay_buffer_capacity", "min_new_samples_for_update",
+        "min_samples_for_update", "extra_trees", "random_seed",
+        "max_review_queue_size",
+    )
+    optional_int_fields = ("replay_sample_limit",)
+    bool_fields = (
+        "allow_pseudo_labels_in_replay", "retrain_from_scratch",
+    )
+    try:
+        for field_name in float_fields:
+            setattr(cfg, field_name, float(getattr(cfg, field_name)))
+        if cfg.uncertainty_threshold is not None:
+            cfg.uncertainty_threshold = float(cfg.uncertainty_threshold)
+        for field_name in int_fields:
+            setattr(cfg, field_name, int(getattr(cfg, field_name)))
+        for field_name in optional_int_fields:
+            value = getattr(cfg, field_name)
+            if value is not None:
+                setattr(cfg, field_name, int(value))
+        for field_name in bool_fields:
+            value = getattr(cfg, field_name)
+            if isinstance(value, str):
+                setattr(cfg, field_name, value.strip().lower() in {"1", "true", "yes", "on"})
+            else:
+                setattr(cfg, field_name, bool(value))
+        cfg.__post_init__()
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid adaptation configuration in {path}: {exc}") from exc
     return cfg
 
 
-DEFAULT_CONFIG = AdaptationConfig()
+DEFAULT_CONFIG = load_config_from_yaml()

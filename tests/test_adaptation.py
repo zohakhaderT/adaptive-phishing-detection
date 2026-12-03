@@ -398,3 +398,389 @@ def test_adversarial_transformations_are_unverified_offline_only():
     variants = generate_transformations([sample])
     assert len(variants) == 3
     assert all(v["verified"] is False for v in variants)
+
+
+
+def test_transactional_failure_injection_stages_and_commits(tmp_path, monkeypatch):
+    """F-06: failure at model staging, replay staging, model commit, or replay commit preserves all state."""
+    import os
+
+    model = _train_real_xgb_on_member1_features()
+    replay_path = tmp_path / "replay.json"
+    seed_buf = ReplayBuffer(capacity=10, storage_path=str(replay_path))
+    seed_buf.add_sample({"url": "https://seed.example.org", "label": 0, "verified": True})
+    seed_buf.save()
+    initial_replay_bytes = replay_path.read_text(encoding="utf-8")
+
+    window = {
+        "window_id": "transaction-1",
+        "urls": ["https://safe.example.org/docs", "http://bad-login.test/verify"],
+        "labels": None,
+    }
+    probs = lambda X: np.array([[0.99, 0.01], [0.01, 0.99]])[:len(X)]
+
+    def _assert_clean_state(adapter, updater, model_dir):
+        assert updater.model is model
+        assert updater.current_version == "v0"
+        assert updater.version_counter == 0
+        assert updater.sample_counts == {}
+        assert len(adapter.replay_buffer) == 1
+        assert adapter.replay_buffer.get_samples()[0]["url"] == "https://seed.example.org"
+        assert replay_path.read_text(encoding="utf-8") == initial_replay_bytes
+        assert (model_dir / "model_v0.joblib").exists()
+        assert not (model_dir / "model_v1.joblib").exists()
+        assert [p.name for p in model_dir.glob("*.tmp")] == []
+        assert [p.name for p in tmp_path.glob("*.tmp")] == []
+
+    # 1. Model staging failure
+    m_dir1 = tmp_path / "models_stage_fail"
+    up1 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir1))
+    ad1 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up1)
+    monkeypatch.setattr(up1, "_stage_model_version", lambda *a, **k: (_ for _ in ()).throw(OSError("model stage failed")))
+    res1 = ad1.run_adaptation({"drift_detected": True}, window, pipeline=model, predict_proba=probs)
+    assert res1["status"] == "failed" and res1["updated"] is False and res1["model"] is model
+    _assert_clean_state(ad1, up1, m_dir1)
+
+    # 2. Replay staging failure
+    m_dir2 = tmp_path / "models_replay_stage_fail"
+    up2 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir2))
+    ad2 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up2)
+    monkeypatch.setattr(ad2.replay_buffer, "stage_save", lambda *a, **k: (_ for _ in ()).throw(OSError("replay stage failed")))
+    res2 = ad2.run_adaptation({"drift_detected": True}, window, pipeline=model, predict_proba=probs)
+    assert res2["status"] == "failed" and res2["updated"] is False and res2["model"] is model
+    _assert_clean_state(ad2, up2, m_dir2)
+
+    # 3. Model commit failure (os.replace fails when committing model_v1)
+    m_dir3 = tmp_path / "models_commit_fail"
+    up3 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir3))
+    ad3 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up3)
+    real_replace = os.replace
+
+    def fail_model_replace(src, dst):
+        if "model_v1" in str(dst):
+            raise OSError("model commit os.replace failed")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_model_replace)
+    res3 = ad3.run_adaptation({"drift_detected": True}, window, pipeline=model, predict_proba=probs)
+    assert res3["status"] == "failed" and res3["updated"] is False and res3["model"] is model
+    _assert_clean_state(ad3, up3, m_dir3)
+
+    # 4. Replay commit failure (os.replace fails on replay.json AFTER model commit -> must roll back model)
+    m_dir4 = tmp_path / "models_replay_commit_fail"
+    up4 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir4))
+    ad4 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up4)
+
+    def fail_replay_replace(src, dst):
+        if str(dst) == str(replay_path):
+            raise OSError("replay commit os.replace failed")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_replay_replace)
+    res4 = ad4.run_adaptation({"drift_detected": True}, window, pipeline=model, predict_proba=probs)
+    assert res4["status"] == "failed" and res4["updated"] is False and res4["model"] is model
+    assert res4["model_version"] == "v0"
+    _assert_clean_state(ad4, up4, m_dir4)
+
+
+def test_replay_os_replace_failure_preserves_existing_file_and_cleans_tmp(tmp_path, monkeypatch):
+    """F-16: os.replace failure during ReplayBuffer.save preserves prior replay.json and cleans .tmp."""
+    import os
+
+    replay_path = tmp_path / "replay.json"
+    buf = ReplayBuffer(capacity=10, storage_path=str(replay_path))
+    buf.add_sample({"url": "https://existing.example.org", "label": 0, "verified": True})
+    buf.save()
+    original_bytes = replay_path.read_text(encoding="utf-8")
+
+    buf.add_sample({"url": "http://new-phish.example.test/login", "label": 1, "verified": True})
+    monkeypatch.setattr(os, "replace", lambda src, dst: (_ for _ in ()).throw(OSError("disk full")))
+
+    with pytest.raises(OSError, match="disk full"):
+        buf.save()
+
+    assert replay_path.read_text(encoding="utf-8") == original_bytes
+    assert [p.name for p in tmp_path.iterdir()] == ["replay.json"]
+
+
+def test_dataframe_feature_schema_is_validated_and_reordered():
+    model = _train_real_xgb_on_member1_features()
+    url = "https://www.wikipedia.org/wiki/Test"
+    expected = extract_features(url)
+    reversed_columns = list(reversed(FEATURE_COLUMNS))
+    canonical_frame = pd.DataFrame([[expected[c] for c in FEATURE_COLUMNS]], columns=FEATURE_COLUMNS)
+    shuffled_frame = pd.DataFrame([[expected[c] for c in reversed_columns]], columns=reversed_columns)
+
+    canonical_rows = AdaptationPipeline._extract_feature_rows(canonical_frame, FEATURE_COLUMNS)
+    shuffled_rows = AdaptationPipeline._extract_feature_rows(shuffled_frame, FEATURE_COLUMNS)
+    assert shuffled_rows == canonical_rows
+
+    extra_frame = shuffled_frame.copy()
+    extra_frame["unexpected_extra_col"] = [99.0]
+    with pytest.warns(UserWarning, match="unexpected extra"):
+        extra_rows = AdaptationPipeline._extract_feature_rows(extra_frame, FEATURE_COLUMNS)
+    assert extra_rows == canonical_rows
+
+    adapter = AdaptationPipeline()
+    bad_frame = shuffled_frame.drop(columns=[reversed_columns[0]])
+    bad = adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data={"urls": [url], "features": bad_frame, "labels": None},
+        pipeline=model,
+    )
+    assert bad["status"] == "failed"
+    assert "missing required columns" in bad["error"]
+
+
+def test_non_canonical_data_payload_raises_error():
+    model = _train_real_xgb_on_member1_features()
+    adapter = AdaptationPipeline()
+    bad_payload = {
+        "window_id": "stream-envelope",
+        "data": [{"url": "https://safe.example.org/docs"}],
+    }
+    with pytest.raises(ValueError, match="Unsupported window_data key 'data'"):
+        adapter._validate_window_payload(bad_payload)
+
+    result = adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data=bad_payload,
+        pipeline=model,
+    )
+    assert result["status"] == "failed"
+    assert result["updated"] is False
+    assert "data" in result["error"]
+
+
+def test_label_mode_verified_eval_only_and_pseudo_rejects_ground_truth():
+    """F-14: pseudo rejects ground-truth labels; verified evaluates only without training."""
+    for non_binary in ("legitimate", "phishing", -1, 2, True, None):
+        with pytest.raises(ValueError):
+            validate_label(non_binary)
+
+    with pytest.raises(ValueError, match="0.85"):
+        AdaptationPipeline(config=AdaptationConfig(confidence_threshold=0.70))
+
+    model = _train_real_xgb_on_member1_features()
+    verified_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="verified"))
+    eval_res = verified_adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data={
+            "window_id": "w_verified_gt",
+            "urls": ["https://www.wikipedia.org/wiki/Python", "http://192.168.1.50/login"],
+            "labels": [0, 1],
+        },
+        pipeline=model,
+    )
+    assert eval_res["status"] == "skipped"
+    assert eval_res["updated"] is False
+    assert eval_res["samples_used"] == 0
+    assert eval_res["model"] is model
+    assert eval_res["label_mode"] == "verified"
+    assert eval_res["accepted_verified_labels"] == 2
+    assert eval_res["evaluation_accuracy"] is not None
+    assert len(verified_adapter.replay_buffer) == 0
+
+    pseudo_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="pseudo"))
+    rejected_gt = pseudo_adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data={
+            "window_id": "w_pseudo_gt_rejected",
+            "urls": ["https://safe.example.org/docs", "http://bad-login.test/verify"],
+            "labels": [0, 1],
+        },
+        pipeline=model,
+    )
+    assert rejected_gt["status"] == "failed"
+    assert rejected_gt["updated"] is False
+    assert rejected_gt["label_mode"] == "pseudo"
+    assert rejected_gt["model"] is model
+
+    performed_pseudo = pseudo_adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data={
+            "window_id": "w_pseudo",
+            "urls": ["https://safe.example.org/docs", "http://bad-login.test/verify"],
+            "labels": None,
+        },
+        pipeline=model,
+        predict_proba=lambda X: np.array([[0.99, 0.01], [0.01, 0.99]])[:len(X)],
+    )
+    assert performed_pseudo["status"] == "performed"
+    assert performed_pseudo["label_mode"] == "pseudo"
+    assert performed_pseudo["accepted_pseudo_labels"] == 2
+    assert performed_pseudo["accepted_verified_labels"] == 0
+
+
+def test_single_class_pseudo_labels_skip_safely_with_labels_none():
+    """F-14: single-class pseudo-labels with labels=None must skip and leave model unchanged."""
+    model = _train_real_xgb_on_member1_features()
+    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="pseudo", confidence_threshold=0.85))
+    result = adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data={
+            "window_id": "w_single_class_pseudo",
+            "urls": ["http://phish-a.test/login", "http://phish-b.test/verify"],
+            "labels": None,
+        },
+        pipeline=model,
+        predict_proba=lambda X: np.tile([0.02, 0.98], (len(X), 1)),
+    )
+    assert result["status"] == "skipped"
+    assert result["updated"] is False
+    assert result["model"] is model
+    assert result["pipeline"] is model
+    assert result["label_mode"] == "pseudo"
+    assert result["samples_used"] == 0
+    assert result["accepted_pseudo_labels"] == 2
+    assert len(adapter.replay_buffer) == 0
+
+
+def test_model_updater_distinguishes_errors_as_failed_vs_single_class_as_skipped():
+    """F-16: invalid labels/features/unverified return 'failed'; single-class returns 'skipped'."""
+    model = _train_real_xgb_on_member1_features()
+    updater = ModelUpdater(base_estimator=model)
+
+    single_class = updater.update(
+        [{"url": "https://safe.example.org", "label": 0, "verified": True}]
+    )
+    assert single_class["status"] == "skipped"
+    assert single_class["error"] is None
+
+    bad_label = updater.update(
+        [
+            {"url": "https://safe.example.org", "label": 0, "verified": True},
+            {"url": "http://bad.test", "label": 2, "verified": True},
+        ]
+    )
+    assert bad_label["status"] == "failed"
+    assert bad_label["error"] is not None
+
+    bad_features = updater.update(
+        [
+            {"url": "https://safe.example.org", "label": 0, "verified": True, "features": [1.0, 2.0]},
+            {"url": "http://bad.test", "label": 1, "verified": True},
+        ]
+    )
+    assert bad_features["status"] == "failed"
+    assert bad_features["error"] is not None
+
+
+def test_fit_and_model_save_failures_preserve_state_and_return_failed(tmp_path, monkeypatch):
+    model = _train_real_xgb_on_member1_features()
+    window = {
+        "window_id": "w_fail_inject",
+        "urls": ["https://safe.example.org/docs", "http://bad-login.test/verify"],
+        "labels": None,
+    }
+    probs = lambda X: np.array([[0.99, 0.01], [0.01, 0.99]])[:len(X)]
+
+    # Fit failure inside ModelUpdater._fit_candidate
+    updater_fit = ModelUpdater(base_estimator=model, model_storage_dir=str(tmp_path / "m_fit"))
+    adapter_fit = AdaptationPipeline(model_updater=updater_fit)
+    monkeypatch.setattr(
+        updater_fit,
+        "_fit_candidate",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("injected fit error")),
+    )
+    res_fit = adapter_fit.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data=window,
+        pipeline=model,
+        predict_proba=probs,
+    )
+    assert res_fit["status"] == "failed"
+    assert res_fit["model"] is model
+    assert res_fit["model_version"] == "v0"
+    assert updater_fit.model is model
+    assert updater_fit.current_version == "v0"
+    assert len(adapter_fit.replay_buffer) == 0
+
+
+def test_model_training_value_error_is_failure_not_validation_skip():
+    class StubModel:
+        feature_names_in_ = np.array(FEATURE_COLUMNS)
+        classes_ = np.array([0, 1])
+
+        def predict_proba(self, X):
+            return np.tile([0.5, 0.5], (len(X), 1))
+
+    updater = ModelUpdater(base_estimator=StubModel())
+    sample0 = {
+        "url": "https://safe.example.org",
+        "label": 0,
+        "verified": True,
+    }
+    sample1 = {
+        "url": "http://bad-login.test",
+        "label": 1,
+        "verified": True,
+    }
+    result = updater.update(
+        [sample0, sample1],
+        trainer=lambda candidate, samples: (_ for _ in ()).throw(ValueError("trainer bug")),
+    )
+    assert result["status"] == "failed"
+    assert result["error"] == "trainer bug"
+    assert updater.current_version == "v0"
+    assert updater.version_counter == 0
+
+
+def test_yaml_config_loader_maps_adaptation_and_replay_settings(tmp_path):
+    from adaptation import load_config_from_yaml
+
+    config_file = tmp_path / "custom.yaml"
+    config_file.write_text(
+        """project:
+  random_seed: 7
+adaptation:
+  confidence_threshold: 0.91
+  min_samples_for_update: 4
+replay:
+  buffer_size: 23
+  storage_path: state/replay.json
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config_from_yaml(str(config_file))
+    assert cfg.random_seed == 7
+    assert cfg.confidence_threshold == 0.91
+    assert cfg.min_samples_for_update == 4
+    assert cfg.replay_buffer_capacity == 23
+    assert cfg.replay_buffer_path == "state/replay.json"
+
+
+
+def test_replay_buffer_persists_and_reloads_across_instances(tmp_path):
+    replay_path = tmp_path / "replay.json"
+    first = ReplayBuffer(capacity=10, storage_path=str(replay_path))
+    first.add_sample({
+        "url": "https://verified.example.org",
+        "label": 0,
+        "verified": True,
+    })
+    first.save()
+
+    restored = ReplayBuffer(capacity=10, storage_path=str(replay_path))
+    assert restored.load() == 1
+    assert len(restored) == 1
+    assert restored.get_samples()[0]["url"] == "https://verified.example.org"
+
+
+def test_declared_feature_column_schema_is_enforced():
+    model = _train_real_xgb_on_member1_features()
+    adapter = AdaptationPipeline()
+    wrong_schema = list(FEATURE_COLUMNS)
+    wrong_schema[0] = "not_url_length"
+    result = adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data={
+            "urls": ["https://safe.example.org"],
+            "features": [[0.0] * len(FEATURE_COLUMNS)],
+            "feature_columns": wrong_schema,
+            "labels": None,
+        },
+        pipeline=model,
+    )
+    assert result["status"] == "failed"
+    assert "Declared feature_columns" in result["error"]

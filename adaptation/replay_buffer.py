@@ -6,6 +6,9 @@ capacity management, evaluation-leakage guards, and compatible Member 1 features
 """
 
 import json
+import os
+import tempfile
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
@@ -150,12 +153,29 @@ class ReplayBuffer:
         self._buffer.append(record)
         return True
 
+    def snapshot_state(self) -> List[Dict[str, Any]]:
+        """Return an isolated snapshot for coordinating a pipeline transaction."""
+        return deepcopy(self._buffer)
+
+    def restore_state(self, snapshot: List[Dict[str, Any]]) -> None:
+        """Restore a previously captured replay state and rebuild its index."""
+        self._buffer = deepcopy(snapshot)
+        for rec in self._buffer:
+            if "_dedup_key" not in rec:
+                rec["_dedup_key"] = self._dedup_key(rec, rec.get("features"))
+        self._rebuild_index()
+
     def add_samples(self, samples: List[Dict[str, Any]]) -> int:
-        """Add multiple eligible samples, returning count inserted/upgraded."""
+        """Add multiple eligible samples atomically, returning inserted/upgraded count."""
+        snapshot = self.snapshot_state()
         added = 0
-        for item in samples:
-            if self.add_sample(item):
-                added += 1
+        try:
+            for item in samples:
+                if self.add_sample(item):
+                    added += 1
+        except Exception:
+            self.restore_state(snapshot)
+            raise
         return added
 
     def get_samples(
@@ -222,8 +242,8 @@ class ReplayBuffer:
         self._buffer.clear()
         self._key_to_index.clear()
 
-    def save(self, filepath: Optional[str] = None) -> str:
-        """Persist replay buffer to JSON (excluding internal dedup keys)."""
+    def stage_save(self, filepath: Optional[str] = None) -> tuple[str, Path]:
+        """Serialize replay buffer to a temporary file without modifying the target."""
         target = filepath or self.storage_path
         if not target:
             raise ValueError("No storage path specified for replay buffer saving.")
@@ -233,8 +253,46 @@ class ReplayBuffer:
         serializable = [
             {k: v for k, v in rec.items() if k != "_dedup_key"} for rec in self._buffer
         ]
-        path.write_text(json.dumps(serializable, indent=2), encoding="utf-8")
-        return str(path)
+        temp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=str(path.parent),
+                prefix=f".{path.name}.", suffix=".tmp", delete=False
+            ) as handle:
+                temp_name = handle.name
+                json.dump(serializable, handle, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            return temp_name, path
+        except Exception:
+            if temp_name and os.path.exists(temp_name):
+                os.unlink(temp_name)
+            raise
+
+    @staticmethod
+    def commit_staged_save(temp_name: str, target_path: Path) -> str:
+        """Atomically replace target_path with staged temp file, cleaning up on error."""
+        try:
+            os.replace(temp_name, target_path)
+            temp_name = ""
+        finally:
+            if temp_name and os.path.exists(temp_name):
+                os.unlink(temp_name)
+        return str(target_path)
+
+    @staticmethod
+    def abort_staged_save(staged: Optional[tuple[str, Path]]) -> None:
+        """Remove a staged temporary replay file without touching the target."""
+        if not staged:
+            return
+        temp_name = staged[0]
+        if temp_name and os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+    def save(self, filepath: Optional[str] = None) -> str:
+        """Persist replay buffer to JSON atomically via staging + os.replace."""
+        temp_name, target_path = self.stage_save(filepath)
+        return self.commit_staged_save(temp_name, target_path)
 
     def load(self, filepath: Optional[str] = None) -> int:
         """Load replay buffer entries from JSON."""
@@ -247,5 +305,15 @@ class ReplayBuffer:
             return 0
 
         data = json.loads(path.read_text(encoding="utf-8"))
-        self.clear()
-        return self.add_samples(data)
+        if not isinstance(data, list):
+            raise ValueError("Replay buffer file must contain a JSON list.")
+        staged = ReplayBuffer(
+            capacity=self.capacity,
+            storage_path=self.storage_path,
+            allow_pseudo_labels=self.allow_pseudo_labels,
+            feature_columns=self.feature_columns,
+        )
+        loaded = staged.add_samples(data)
+        self._buffer = staged._buffer
+        self._key_to_index = staged._key_to_index
+        return loaded

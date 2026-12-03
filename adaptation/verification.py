@@ -28,10 +28,10 @@ def validate_label(label: Any) -> int:
     elif isinstance(label, int):
         val = label
     elif isinstance(label, str):
-        stripped = label.strip().lower()
-        if stripped in ("0", "legitimate", "benign"):
+        stripped = label.strip()
+        if stripped == "0":
             val = LABEL_LEGITIMATE
-        elif stripped in ("1", "phishing"):
+        elif stripped == "1":
             val = LABEL_PHISHING
         else:
             raise ValueError(f"Invalid label string {label!r}: expected 0 or 1.")
