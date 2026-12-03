@@ -56,7 +56,7 @@ class AdaptationPipeline:
         trainer: Optional[Callable[..., Any]] = None,
     ):
         self.config = config if config is not None else load_config_from_yaml()
-        if float(self.config.confidence_threshold) < 0.85:
+        if self.config.label_mode == "pseudo" and float(self.config.confidence_threshold) < 0.85:
             raise ValueError(
                 f"Pseudo-label confidence_threshold must be >= 0.85, got {self.config.confidence_threshold}"
             )
@@ -105,6 +105,7 @@ class AdaptationPipeline:
         accepted_pseudo_labels: int = 0,
         accepted_verified_labels: int = 0,
         rejected_uncertain_samples: int = 0,
+        unlabeled_ignored: int = 0,
         selected_samples: int = 0,
         label_mode: Optional[str] = None,
         evaluation_accuracy: Optional[float] = None,
@@ -132,6 +133,7 @@ class AdaptationPipeline:
             "accepted_pseudo_labels": accepted_pseudo_labels,
             "accepted_verified_labels": accepted_verified_labels,
             "rejected_uncertain_samples": rejected_uncertain_samples,
+            "unlabeled_ignored": unlabeled_ignored,
             "selected_samples": selected_samples,
             "replay_sample_count": len(self.replay_buffer),
             "reason": reason,
@@ -209,6 +211,10 @@ class AdaptationPipeline:
                 "Unsupported window_data key 'data': pass canonical payload keys "
                 "('window_id', 'features', 'urls', 'labels') instead."
             )
+        if ReplayBuffer._is_eval_sample(window_data):
+            raise ValueError(
+                "Refusing evaluation/test window in adaptation to prevent leakage."
+            )
         return window_data
 
     def _prepare_incoming_records(
@@ -219,6 +225,11 @@ class AdaptationPipeline:
         """Build normalized labeled vs unlabeled incoming records from window_data."""
         if "labeled_samples" in window_data and window_data.get("urls") is None and window_data.get("features") is None:
             labeled = list(window_data.get("labeled_samples") or [])
+            for rec in labeled:
+                if isinstance(rec, dict) and ReplayBuffer._is_eval_sample(rec):
+                    raise ValueError(
+                        f"Refusing evaluation/test sample in adaptation to prevent leakage: {rec.get('url')}"
+                    )
             verified, unverified = separate_verified_samples(labeled)
             normalized_unlabeled: List[Dict[str, Any]] = []
             for rec in verified:
@@ -268,6 +279,22 @@ class AdaptationPipeline:
         else:
             label_seq = [None] * n_rows
 
+        splits_seq = window_data.get("splits")
+        if splits_seq is not None:
+            splits_list = list(splits_seq)
+            if len(splits_list) != n_rows:
+                raise ValueError("Number of splits must match number of incoming samples.")
+        else:
+            splits_list = [None] * n_rows
+
+        is_eval_seq = window_data.get("is_eval")
+        if isinstance(is_eval_seq, (list, tuple)):
+            eval_list = list(is_eval_seq)
+            if len(eval_list) != n_rows:
+                raise ValueError("Number of is_eval flags must match number of incoming samples.")
+        else:
+            eval_list = [False] * n_rows
+
         verified_records: List[Dict[str, Any]] = []
         unlabeled_records: List[Dict[str, Any]] = []
 
@@ -278,6 +305,14 @@ class AdaptationPipeline:
             if feat_rows is not None:
                 rec["features"] = feat_rows[idx]
                 rec["feature_columns"] = list(feature_columns)
+            if splits_list[idx] is not None:
+                rec["split"] = splits_list[idx]
+            if eval_list[idx]:
+                rec["is_eval"] = True
+            if ReplayBuffer._is_eval_sample(rec):
+                raise ValueError(
+                    f"Refusing evaluation/test sample in adaptation to prevent leakage: {rec.get('url')}"
+                )
 
             raw_label = label_seq[idx]
             if _is_missing_label(raw_label):
@@ -351,21 +386,22 @@ class AdaptationPipeline:
                     item["features"] = extract_sample_features(item, feature_columns)
                     item["feature_columns"] = list(feature_columns)
 
-            if self.config.label_mode == "verified":
-                eval_acc: Optional[float] = None
-                has_predictor = predict_proba is not None or (
-                    active_model is not None and hasattr(active_model, "predict_proba")
+            eval_acc: Optional[float] = None
+            has_predictor = predict_proba is not None or (
+                active_model is not None and hasattr(active_model, "predict_proba")
+            )
+            if verified_new and has_predictor:
+                p_legit, p_phish = compute_class_probabilities(
+                    verified_new,
+                    pipeline=active_model,
+                    predict_proba=predict_proba,
+                    feature_columns=feature_columns,
                 )
-                if verified_new and has_predictor:
-                    p_legit, p_phish = compute_class_probabilities(
-                        verified_new,
-                        pipeline=active_model,
-                        predict_proba=predict_proba,
-                        feature_columns=feature_columns,
-                    )
-                    preds = [1 if float(p1) >= float(p0) else 0 for p0, p1 in zip(p_legit, p_phish)]
-                    truths = [int(s["label"]) for s in verified_new]
-                    eval_acc = float(sum(p == y for p, y in zip(preds, truths)) / len(truths))
+                preds = [1 if float(p1) >= float(p0) else 0 for p0, p1 in zip(p_legit, p_phish)]
+                truths = [int(s["label"]) for s in verified_new]
+                eval_acc = float(sum(p == y for p, y in zip(preds, truths)) / len(truths))
+
+            if self.config.label_mode == "verified":
                 return self._build_result(
                     status="skipped",
                     model=active_model,
@@ -387,19 +423,13 @@ class AdaptationPipeline:
                     ),
                 )
 
-            if verified_new:
-                raise ValueError(
-                    "label_mode='pseudo' rejects supplied ground-truth labels; pass labels=None."
-                )
-
             accepted_pseudo: List[Dict[str, Any]] = []
             rejected_uncertain: List[Dict[str, Any]] = []
+            unlabeled_ignored = 0
 
-            if unlabeled_raw:
-                has_predictor = predict_proba is not None or (
-                    active_model is not None and hasattr(active_model, "predict_proba")
-                )
-                if not has_predictor:
+            if self.config.label_mode == "analyst_verified":
+                unlabeled_ignored = len(unlabeled_raw)
+                if not verified_new:
                     return self._build_result(
                         status="skipped",
                         model=active_model,
@@ -411,27 +441,65 @@ class AdaptationPipeline:
                         start_time=start_time,
                         window_id=window_id,
                         drift_detected=True,
-                        label_mode="pseudo",
+                        label_mode="analyst_verified",
+                        evaluation_accuracy=eval_acc,
+                        accepted_verified_labels=0,
+                        accepted_pseudo_labels=0,
+                        rejected_uncertain_samples=0,
+                        unlabeled_ignored=unlabeled_ignored,
+                        selected_samples=unlabeled_ignored,
                         reason=(
-                            "Label-free window received without a predictor "
-                            "(pipeline.predict_proba or predict_proba)."
+                            "label_mode='analyst_verified' received no verified labels "
+                            "in window; skipping update."
                         ),
                     )
-                accepted_pseudo, rejected_uncertain = select_confident_pseudo_labels(
-                    unlabeled_raw,
-                    pipeline=active_model,
-                    predict_proba=predict_proba,
-                    confidence_threshold=self.config.confidence_threshold,
-                    feature_columns=feature_columns,
-                )
-                self.unverified_review_queue.extend(rejected_uncertain)
-                self.unverified_review_queue = self.unverified_review_queue[
-                    -self.config.max_review_queue_size:
-                ]
+                accepted_new = verified_new
+                accepted_verified_count = len(verified_new)
+                accepted_pseudo_count = 0
+                selected_count = len(verified_new) + unlabeled_ignored
+            else:
+                if verified_new:
+                    raise ValueError(
+                        "label_mode='pseudo' rejects supplied ground-truth labels; pass labels=None."
+                    )
+
+                if unlabeled_raw:
+                    if not has_predictor:
+                        return self._build_result(
+                            status="skipped",
+                            model=active_model,
+                            model_version=current_version,
+                            previous_version=current_version,
+                            samples_used=0,
+                            new_samples_used=0,
+                            replay_samples_used=0,
+                            start_time=start_time,
+                            window_id=window_id,
+                            drift_detected=True,
+                            label_mode="pseudo",
+                            reason=(
+                                "Label-free window received without a predictor "
+                                "(pipeline.predict_proba or predict_proba)."
+                            ),
+                        )
+                    accepted_pseudo, rejected_uncertain = select_confident_pseudo_labels(
+                        unlabeled_raw,
+                        pipeline=active_model,
+                        predict_proba=predict_proba,
+                        confidence_threshold=self.config.confidence_threshold,
+                        feature_columns=feature_columns,
+                    )
+                    self.unverified_review_queue.extend(rejected_uncertain)
+                    self.unverified_review_queue = self.unverified_review_queue[
+                        -self.config.max_review_queue_size:
+                    ]
+
+                accepted_new = accepted_pseudo
+                accepted_verified_count = 0
+                accepted_pseudo_count = len(accepted_pseudo)
+                selected_count = len(accepted_new) + len(rejected_uncertain)
 
             effective_label_mode = self.config.label_mode
-            accepted_new = accepted_pseudo
-            selected_count = len(accepted_new) + len(rejected_uncertain)
 
             if len(accepted_new) < self.config.min_new_samples_for_update:
                 return self._build_result(
@@ -446,9 +514,11 @@ class AdaptationPipeline:
                     window_id=window_id,
                     drift_detected=True,
                     label_mode=effective_label_mode,
-                    accepted_pseudo_labels=len(accepted_pseudo),
-                    accepted_verified_labels=0,
+                    evaluation_accuracy=eval_acc,
+                    accepted_pseudo_labels=accepted_pseudo_count,
+                    accepted_verified_labels=accepted_verified_count,
                     rejected_uncertain_samples=len(rejected_uncertain),
+                    unlabeled_ignored=unlabeled_ignored,
                     selected_samples=selected_count,
                     reason=(
                         f"Insufficient accepted samples ({len(accepted_new)}) "
@@ -481,9 +551,11 @@ class AdaptationPipeline:
                     window_id=window_id,
                     drift_detected=True,
                     label_mode=effective_label_mode,
-                    accepted_pseudo_labels=len(accepted_pseudo),
-                    accepted_verified_labels=0,
+                    evaluation_accuracy=eval_acc,
+                    accepted_pseudo_labels=accepted_pseudo_count,
+                    accepted_verified_labels=accepted_verified_count,
                     rejected_uncertain_samples=len(rejected_uncertain),
+                    unlabeled_ignored=unlabeled_ignored,
                     selected_samples=selected_count,
                     reason=(
                         f"Insufficient combined samples ({total_candidates}) for update; "
@@ -504,7 +576,7 @@ class AdaptationPipeline:
                 replay_samples=replay_samples,
                 current_model=active_model,
                 feature_columns=feature_columns,
-                allow_pseudo_labels=True,
+                allow_pseudo_labels=(self.config.label_mode == "pseudo"),
                 trainer=self.trainer,
                 current_version=current_version,
             )
@@ -522,9 +594,11 @@ class AdaptationPipeline:
                     window_id=window_id,
                     drift_detected=True,
                     label_mode=effective_label_mode,
-                    accepted_pseudo_labels=len(accepted_pseudo),
-                    accepted_verified_labels=0,
+                    evaluation_accuracy=eval_acc,
+                    accepted_pseudo_labels=accepted_pseudo_count,
+                    accepted_verified_labels=accepted_verified_count,
                     rejected_uncertain_samples=len(rejected_uncertain),
+                    unlabeled_ignored=unlabeled_ignored,
                     selected_samples=selected_count,
                     reason=staged_model["reason"],
                     error=staged_model["error"],
@@ -577,9 +651,11 @@ class AdaptationPipeline:
                 window_id=window_id,
                 drift_detected=True,
                 label_mode=effective_label_mode,
-                accepted_pseudo_labels=len(accepted_pseudo),
-                accepted_verified_labels=0,
+                evaluation_accuracy=eval_acc,
+                accepted_pseudo_labels=accepted_pseudo_count,
+                accepted_verified_labels=accepted_verified_count,
                 rejected_uncertain_samples=len(rejected_uncertain),
+                unlabeled_ignored=unlabeled_ignored,
                 selected_samples=selected_count,
                 reason=commit_res["reason"],
             )
