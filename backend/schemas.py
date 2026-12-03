@@ -1,11 +1,12 @@
 """Pydantic models mirroring frontend/lib/types.ts. Keep both in sync."""
-from typing import List, Literal
+from typing import List, Literal, Optional
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, field_validator
 
 DriftState = Literal["STABLE", "WARNING", "DRIFT DETECTED"]
 Risk = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+DataSource = Literal["none", "sample", "pipeline_logs"]
 MAX_URL_LEN = 2048
 MAX_BATCH = 100
 
@@ -41,7 +42,8 @@ class BatchRequest(BaseModel):
 
 
 class SystemStatus(BaseModel):
-    modelStatus: Literal["ACTIVE", "ADAPTING", "OFFLINE"]
+    modelStatus: Literal["ACTIVE", "UNAVAILABLE"]
+    modelLoaded: bool
     driftStatus: DriftState
     accuracy: float
     phishingRecall: float
@@ -50,13 +52,14 @@ class SystemStatus(BaseModel):
     lastAdaptation: str
     modelVersion: str
     backendConnected: bool
+    dataSource: DataSource
 
 
 class FeatureIndicator(BaseModel):
     name: str
     value: str
     level: Literal["safe", "warning", "high"]
-    importance: float
+    importance: Optional[float] = None
 
 
 class URLScanResult(BaseModel):
@@ -64,11 +67,13 @@ class URLScanResult(BaseModel):
     url: str
     prediction: Literal["PHISHING", "LEGITIMATE"]
     confidence: float
+    phishingProbability: float
     risk: Risk
     modelVersion: str
+    modelLoaded: bool
     timestamp: str
     features: List[FeatureIndicator]
-    explanationSource: Literal["mock", "shap", "feature_importance"]
+    explanationSource: Literal["global_feature_importance", "none"]
 
 
 class DriftEvent(BaseModel):
@@ -86,6 +91,7 @@ class DriftStatus(BaseModel):
     affectedFeatures: List[str]
     currentWindow: str
     referenceWindow: str
+    dataSource: DataSource
 
 
 class DistributionPoint(BaseModel):
@@ -97,3 +103,18 @@ class DistributionPoint(BaseModel):
 class FeatureDistribution(BaseModel):
     feature: str
     points: List[DistributionPoint]
+
+
+class HealthStatus(BaseModel):
+    status: Literal["ok"]
+    modelLoaded: bool
+
+
+class ModelInfo(BaseModel):
+    loaded: bool
+    version: Optional[str] = None
+    format: Optional[str] = None
+    source: Optional[Literal["base", "active.json"]] = None
+    loadedAt: Optional[str] = None
+    featureCount: int
+    error: Optional[str] = None

@@ -1,9 +1,8 @@
-"""Temporary stand-in for Member 1's predict_url().
+"""TEST-ONLY rule-based stub (never imported by backend/services.py or live serving).
 
-Rule-based, returns the same shape the real function should return:
-    {"prediction": "PHISHING" | "LEGITIMATE", "confidence": 0.0-1.0}
-"confidence" is the confidence in the returned prediction.
-Delete or ignore this once models/predict.py works.
+Kept solely so legacy unit tests of the stub itself continue to work.
+Live prediction always requires a real validated model via ModelRegistry and
+returns HTTP 503 when unavailable.
 """
 import re
 from urllib.parse import urlparse

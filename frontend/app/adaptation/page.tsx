@@ -1,2 +1,2 @@
 import { EmptyState } from "@/components/ui";
-export default function Page() { return <EmptyState title="Not built yet" body="This page is planned. Its types are already declared in lib/types.ts." />; }
+export default function Page() { return <EmptyState title="Coming soon" body="Model adaptation history will appear here once connected to the adaptation log endpoint." />; }

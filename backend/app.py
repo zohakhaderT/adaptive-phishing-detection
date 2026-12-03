@@ -2,14 +2,30 @@
     uvicorn backend.app:app --reload --port 8000
 Docs: http://localhost:8000/docs
 """
-from typing import List
+import hmac
+import logging
+import os
+from typing import List, Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from . import services
-from .schemas import (BatchRequest, DriftEvent, DriftStatus, FeatureDistribution,
-                      PredictRequest, SystemStatus, URLScanResult)
+from .model_registry import ModelNotLoadedError, registry
+from .schemas import (
+    BatchRequest,
+    DriftEvent,
+    DriftStatus,
+    FeatureDistribution,
+    HealthStatus,
+    ModelInfo,
+    PredictRequest,
+    SystemStatus,
+    URLScanResult,
+)
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Adaptive Phishing URL Detection API", version="0.1.0")
 
@@ -21,9 +37,43 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(ModelNotLoadedError)
+async def model_not_loaded_handler(_request: Request, _exc: ModelNotLoadedError):
+    return JSONResponse(status_code=503, content={"detail": "Model not available"})
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, _exc: Exception):
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal error"})
+
+
 @app.get("/")
 def root() -> dict:
     return {"service": "adaptive-phishing-api", "docs": "/docs"}
+
+
+@app.get("/health", response_model=HealthStatus)
+def health():
+    """Liveness probe; always returns 200 with current modelLoaded state."""
+    return {"status": "ok", "modelLoaded": bool(registry.info()["loaded"])}
+
+
+@app.get("/model/info", response_model=ModelInfo)
+def model_info():
+    """Return metadata about the currently loaded model."""
+    return registry.info()
+
+
+@app.post("/model/reload", response_model=ModelInfo)
+def model_reload(x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token")):
+    """Reload the active model from disk (protected by BACKEND_ADMIN_TOKEN)."""
+    expected = os.environ.get("BACKEND_ADMIN_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="reload disabled")
+    if x_admin_token is None or not hmac.compare_digest(x_admin_token, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return registry.reload()
 
 
 @app.post("/predict", response_model=URLScanResult)
