@@ -46,5 +46,18 @@ python evaluation/verify_json_prediction_parity.py
 
 ## Known Limitations
 
-- **Path-feature shortcut in PhiUSIIL**: In the PhiUSIIL dataset, legitimate rows almost exclusively consist of bare root domains without paths. As a result, the grouped model can score real-world legitimate URLs that contain paths (e.g., `http://google.com/`, `https://github.com/torvalds/linux`) as phishing.
-- **Conflicting duplicate feature vectors**: The dataset investigation found feature vectors associated with both labels. Grouping identical feature vectors prevents exact-vector overlap between train and test, but it cannot resolve contradictory labels for indistinguishable feature rows. The reported grouped metrics must be interpreted with this limitation; this split is not domain-level or future-time validation.
+### F-02: the model learned a dataset shortcut and scores real legitimate URLs as phishing
+
+**Do not quote the 99.6% grouped accuracy as real-world performance.** Evidence (reproduce with `python evaluation/ablation_path_features.py`; outputs in `evaluation/ablation_results.csv` and `evaluation/probe_urls.csv`):
+
+- In `data/processed/features.csv`, **100% of legitimate rows are `https://www.<domain>` homepages with no path and no query**. 0% of legitimate rows have a path or query, 0% lack a subdomain, and 100% use HTTPS. Phishing rows: 59.9% have a path or query, 13.9% have no subdomain, 48.7% use HTTPS.
+- A **no-model rule** ("legitimate iff HTTPS + has subdomain + no path/query") scores **99.32%** on the same grouped test split, versus 99.62% for the XGBoost model. The model has essentially learned this rule.
+- On 8 hand-picked legitimate probe URLs, the shipped model scores **7 of 8 as phishing**. The only one it gets right is `https://www.google.com`, which looks like a dataset row. `https://google.com` (no `www`) scores 0.9994, and `https://github.com/torvalds/linux` scores 1.0000. (The probes are hand-written, not an evaluation set.)
+- Dropping features does not fix it. Without the path features the model still gets 99.2% and still flags 7/8 probes, because `url_length`, `num_dots` and similar features still encode path and `www`. Dropping eight host- and length-related features gets 94.6% accuracy and 3/8 probes flagged, but the 16-feature schema is shared with M2/M5, and the model has still never seen a legitimate URL with a path, so its behaviour on such URLs is accidental rather than learned.
+- A real fix needs new data: legitimate URLs with paths, queries and no `www` (for example sampled from a popular-domains list with real page URLs), then retraining. That is not available in this repository.
+
+**Consequences for integration:** the pipeline, API and drift/adaptation plumbing are valid for testing and demos on PhiUSIIL-style data (`https://www.<domain>` for legitimate, anything else for phishing). Any claim of real-world URL classification quality is not supported by this model.
+
+### Conflicting duplicate feature vectors
+
+The dataset investigation found feature vectors associated with both labels. Grouping identical feature vectors prevents exact-vector overlap between train and test, but it cannot resolve contradictory labels for indistinguishable feature rows. The reported grouped metrics must be interpreted with this limitation; this split is not domain-level or future-time validation.

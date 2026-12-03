@@ -94,3 +94,20 @@ class TestSinglePredictUrlFormat:
         assert set(result) == {"prediction", "confidence"}
         assert result["prediction"] in ("phishing", "legitimate")
         assert 0.0 <= result["confidence"] <= 1.0
+
+
+class TestAblationArtifactsExist:
+    """F-02: the README's ablation claims must be backed by committed artifacts."""
+
+    def test_ablation_results_and_probes_are_committed(self):
+        from pathlib import Path
+        import pandas as pd
+
+        evaluation = Path(__file__).resolve().parents[1] / "evaluation"
+        results = pd.read_csv(evaluation / "ablation_results.csv")
+        probes = pd.read_csv(evaluation / "probe_urls.csv")
+
+        assert results["condition"].str.contains("all_16_features").any()
+        assert results["condition"].str.contains("NO MODEL").any()
+        assert {"url", "true_label"} <= set(probes.columns)
+        assert len(probes) >= 8
