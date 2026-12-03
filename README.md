@@ -22,6 +22,7 @@ python -m models.train
 
 - `python -m features.build_features` extracts the 16 `FEATURE_COLUMNS` plus `label` (and `url` if present) into `data/processed/features.csv`.
 - `python -m models.train` trains both `models/xgboost_baseline.json` (stratified 80/20 split) and `models/xgboost_grouped.json` (grouped 80/20 split by identical feature vectors) with `random_state=42`, and writes `evaluation/split_indices.csv` (`row_index,baseline_split,grouped_split`). It also saves matching `.joblib` estimator artifacts for adaptation workflows.
+- Training is deterministic (`n_jobs=1`): with the pinned `requirements.txt`, rerunning `python -m models.train` reproduces the committed `.json` models byte-for-byte. `evaluation/environment_versions.txt` is rewritten by the training script, so it always records the library versions that produced the artifacts.
 - The raw label column is validated to contain both values `{0, 1}` only before conversion. Features must be numeric and finite.
 
 ## Canonical Inference API (for M3, M4, M5)

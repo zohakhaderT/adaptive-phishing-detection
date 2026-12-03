@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import platform
 import joblib
 import numpy as np
 import pandas as pd
@@ -32,8 +33,27 @@ MODEL_PARAMS = {
     "colsample_bytree": 0.8,
     "eval_metric": "logloss",
     "random_state": RANDOM_STATE,
-    "n_jobs": -1,
+    # n_jobs=1 keeps histogram accumulation order fixed, so retraining with the
+    # pinned requirements.txt reproduces the committed model files byte-for-byte.
+    "n_jobs": 1,
 }
+
+
+def write_environment_versions(path: Path) -> None:
+    """Record the exact library versions used to produce the model artifacts."""
+    import sklearn
+    import xgboost
+
+    lines = [
+        "Python ML environment used to produce models/*.json and models/*.joblib",
+        f"Python: {platform.python_version()}",
+        f"XGBoost: {xgboost.__version__}",
+        f"scikit-learn: {sklearn.__version__}",
+        f"pandas: {pd.__version__}",
+        f"numpy: {np.__version__}",
+        f"joblib: {joblib.__version__}",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _convert_raw_labels(raw_labels: pd.Series) -> pd.Series:
@@ -140,6 +160,8 @@ def train_model(data_file: Path = DATA_FILE) -> None:
         "grouped_split": grouped_split,
     })
     split_df.to_csv(EVALUATION_FOLDER / "split_indices.csv", index=False)
+
+    write_environment_versions(EVALUATION_FOLDER / "environment_versions.txt")
 
     print(f"\nTraining complete. Saved JSON models to {MODEL_FOLDER} and split_indices.csv to {EVALUATION_FOLDER}.")
 

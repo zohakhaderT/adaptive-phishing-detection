@@ -111,3 +111,31 @@ class TestAblationArtifactsExist:
         assert results["condition"].str.contains("NO MODEL").any()
         assert {"url", "true_label"} <= set(probes.columns)
         assert len(probes) >= 8
+
+
+class TestEnvironmentVersionsMatchRequirements:
+    """F-36: evaluation/environment_versions.txt must agree with requirements.txt."""
+
+    def test_recorded_versions_match_pins(self):
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        pins = {}
+        for line in (root / "requirements.txt").read_text().splitlines():
+            if "==" in line:
+                name, version = line.strip().split("==", 1)
+                pins[name.lower()] = version
+        recorded = {}
+        for line in (root / "evaluation" / "environment_versions.txt").read_text().splitlines():
+            if ":" in line:
+                name, version = line.split(":", 1)
+                recorded[name.strip().lower()] = version.strip()
+
+        for recorded_name, pin_name in [
+            ("xgboost", "xgboost"), ("scikit-learn", "scikit-learn"),
+            ("pandas", "pandas"), ("numpy", "numpy"), ("joblib", "joblib"),
+        ]:
+            assert recorded[recorded_name] == pins[pin_name], (
+                f"{recorded_name}: environment_versions.txt={recorded[recorded_name]} "
+                f"but requirements.txt pins {pins[pin_name]}"
+            )
