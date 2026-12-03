@@ -9,8 +9,10 @@ from typing import List, Optional
 class AdaptationConfig:
     """Central configuration parameters for drift-triggered adaptation."""
 
-    # Explicit label policy: "pseudo" (confidence-filtered pseudo-labels when labels=None)
-    # or "verified" (requires ground-truth {0, 1} labels; never pseudo-labels).
+    # Explicit label policy:
+    # - "pseudo": confidence-filtered pseudo-labels when labels=None (rejects ground-truth labels)
+    # - "verified": ground-truth labels used for evaluation only (no training)
+    # - "analyst_verified": trains on supplied {0, 1} verified labels and ignores unlabelled rows
     label_mode: str = "pseudo"
 
     # Minimum confidence max(P(legit), P(phish)) required to accept a pseudo-label
@@ -62,9 +64,10 @@ class AdaptationConfig:
     max_review_queue_size: int = 1000
 
     def __post_init__(self) -> None:
-        if self.label_mode not in ("pseudo", "verified"):
+        if self.label_mode not in ("pseudo", "verified", "analyst_verified"):
             raise ValueError(
-                f"label_mode must be 'pseudo' or 'verified', got {self.label_mode!r}"
+                "label_mode must be 'pseudo', 'verified', or 'analyst_verified', "
+                f"got {self.label_mode!r}"
             )
         if not (0.5 < float(self.confidence_threshold) <= 1.0):
             raise ValueError(

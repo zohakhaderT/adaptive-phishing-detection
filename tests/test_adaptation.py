@@ -784,3 +784,324 @@ def test_declared_feature_column_schema_is_enforced():
     )
     assert result["status"] == "failed"
     assert "Declared feature_columns" in result["error"]
+
+
+def test_analyst_verified_trains_and_improves_accuracy_on_shifted_data():
+    """T2: analyst_verified trains on ~5% labelled drifted samples and improves hold-out accuracy."""
+    from sklearn.metrics import accuracy_score
+
+    rng = np.random.default_rng(42)
+
+    def _make_unshifted(n_per_class: int) -> tuple[pd.DataFrame, np.ndarray]:
+        legit = np.column_stack([
+            rng.normal(25, 4, n_per_class),   # url_length
+            rng.normal(12, 2, n_per_class),   # hostname_length
+            rng.normal(6, 2, n_per_class),    # path_length
+            rng.normal(0, 0.5, n_per_class),  # query_length
+            rng.normal(1, 0.5, n_per_class),  # num_digits
+            rng.normal(2, 0.4, n_per_class),  # num_dots
+            np.zeros(n_per_class),
+            np.zeros(n_per_class),
+            np.zeros(n_per_class),
+            np.zeros(n_per_class),
+            rng.normal(2, 0.5, n_per_class),
+            np.zeros(n_per_class),
+            rng.normal(1, 0.3, n_per_class),
+            np.zeros(n_per_class),
+            np.ones(n_per_class),
+            np.zeros(n_per_class),
+        ])
+        phish = np.column_stack([
+            rng.normal(65, 6, n_per_class),   # url_length
+            rng.normal(28, 4, n_per_class),   # hostname_length
+            rng.normal(20, 4, n_per_class),   # path_length
+            rng.normal(10, 3, n_per_class),   # query_length
+            rng.normal(8, 2, n_per_class),    # num_digits
+            rng.normal(4, 0.6, n_per_class),  # num_dots
+            rng.normal(3, 1, n_per_class),
+            np.zeros(n_per_class),
+            np.zeros(n_per_class),
+            np.zeros(n_per_class),
+            rng.normal(4, 1, n_per_class),
+            rng.normal(2, 0.5, n_per_class),
+            rng.normal(3, 0.5, n_per_class),
+            np.zeros(n_per_class),
+            np.zeros(n_per_class),
+            np.ones(n_per_class),
+        ])
+        X = pd.DataFrame(np.vstack([legit, phish]), columns=FEATURE_COLUMNS)
+        y = np.array([0] * n_per_class + [1] * n_per_class)
+        return X, y
+
+    def _make_shifted(n_per_class: int) -> tuple[pd.DataFrame, np.ndarray]:
+        # Concept/feature shift: legit URLs become longer with query params;
+        # phishing URLs become shorter with https=1 and no classic suspicious keywords.
+        legit = np.column_stack([
+            rng.normal(75, 5, n_per_class),   # shifted longer url_length
+            rng.normal(30, 3, n_per_class),
+            rng.normal(25, 3, n_per_class),
+            rng.normal(12, 2, n_per_class),
+            rng.normal(6, 1.5, n_per_class),
+            rng.normal(4, 0.5, n_per_class),
+            np.zeros(n_per_class),
+            np.zeros(n_per_class),
+            np.zeros(n_per_class),
+            np.zeros(n_per_class),
+            rng.normal(4, 0.5, n_per_class),
+            rng.normal(2, 0.5, n_per_class),
+            rng.normal(2, 0.4, n_per_class),
+            np.zeros(n_per_class),
+            np.ones(n_per_class),
+            np.zeros(n_per_class),
+        ])
+        phish = np.column_stack([
+            rng.normal(22, 3, n_per_class),   # shifted shorter url_length
+            rng.normal(11, 2, n_per_class),
+            rng.normal(5, 1.5, n_per_class),
+            rng.normal(0, 0.5, n_per_class),
+            rng.normal(1, 0.5, n_per_class),
+            rng.normal(2, 0.4, n_per_class),
+            rng.normal(2, 0.5, n_per_class),
+            np.zeros(n_per_class),
+            np.zeros(n_per_class),
+            np.zeros(n_per_class),
+            rng.normal(2, 0.4, n_per_class),
+            np.zeros(n_per_class),
+            rng.normal(1, 0.3, n_per_class),
+            np.zeros(n_per_class),
+            np.ones(n_per_class),
+            np.zeros(n_per_class),
+        ])
+        X = pd.DataFrame(np.vstack([legit, phish]), columns=FEATURE_COLUMNS)
+        y = np.array([0] * n_per_class + [1] * n_per_class)
+        return X, y
+
+    X_train, y_train = _make_unshifted(80)
+    base_model = XGBClassifier(
+        n_estimators=15, max_depth=3, learning_rate=0.15, eval_metric="logloss", random_state=42
+    )
+    base_model.fit(X_train, y_train)
+
+    X_win, y_win = _make_shifted(250)  # 500 rows
+    X_hold, y_hold = _make_shifted(60)  # 120 hold-out rows
+
+    before_acc = accuracy_score(y_hold, base_model.predict(X_hold))
+
+    # Reveal ~5% analyst-verified labels (12 legit + 13 phish = 25/500)
+    labels_budget: list = [None] * len(y_win)
+    for idx in list(range(12)) + list(range(250, 263)):
+        labels_budget[idx] = int(y_win[idx])
+
+    adapter = AdaptationPipeline(
+        config=AdaptationConfig(label_mode="analyst_verified", retrain_from_scratch=True)
+    )
+    res = adapter.run_adaptation(
+        drift_event={"drift_detected": True, "drift_score": 0.65, "window_id": "w_shift"},
+        window_data={"window_id": "w_shift", "features": X_win, "urls": None, "labels": labels_budget},
+        pipeline=base_model,
+    )
+
+    assert res["status"] == "performed"
+    assert res["updated"] is True
+    assert res["model_version"] == "v1"
+    assert res["label_mode"] == "analyst_verified"
+    assert res["accepted_verified_labels"] == 25
+    assert res["accepted_pseudo_labels"] == 0
+    assert res["unlabeled_ignored"] == 475
+    assert res["evaluation_accuracy"] is not None
+
+    after_acc = accuracy_score(y_hold, res["model"].predict(X_hold))
+    assert after_acc > before_acc
+
+
+def test_analyst_verified_ignores_unlabelled_rows_and_skips_without_labels():
+    model = _train_real_xgb_on_member1_features()
+    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified"))
+
+    # All unlabeled -> skipped
+    res_none = adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data={
+            "window_id": "w_no_labels",
+            "urls": ["https://www.wikipedia.org/wiki/Python", "http://192.168.1.50/login"],
+            "labels": None,
+        },
+        pipeline=model,
+    )
+    assert res_none["status"] == "skipped"
+    assert res_none["updated"] is False
+    assert res_none["label_mode"] == "analyst_verified"
+    assert res_none["accepted_verified_labels"] == 0
+    assert res_none["unlabeled_ignored"] == 2
+    assert res_none["model"] is model
+
+    # Mix of labeled + unlabeled -> trains only on labeled, ignores unlabeled
+    res_mixed = adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data={
+            "window_id": "w_mixed",
+            "urls": [
+                "https://www.wikipedia.org/wiki/Python",
+                "http://192.168.1.50/login",
+                "https://docs.python.org/3/",
+            ],
+            "labels": [0, 1, None],
+        },
+        pipeline=model,
+    )
+    assert res_mixed["status"] == "performed"
+    assert res_mixed["accepted_verified_labels"] == 2
+    assert res_mixed["accepted_pseudo_labels"] == 0
+    assert res_mixed["unlabeled_ignored"] == 1
+
+
+def test_analyst_verified_single_class_labels_skip_safely():
+    model = _train_real_xgb_on_member1_features()
+    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified"))
+    res = adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data={
+            "window_id": "w_single",
+            "urls": ["http://192.168.1.50/login", "http://192.168.1.51/login"],
+            "labels": [1, 1],
+        },
+        pipeline=model,
+    )
+    assert res["status"] == "skipped"
+    assert res["updated"] is False
+    assert res["error"] is None
+    assert res["model"] is model
+    assert res["label_mode"] == "analyst_verified"
+
+
+def test_analyst_verified_rejects_invalid_labels():
+    model = _train_real_xgb_on_member1_features()
+    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified"))
+    for bad_labels in ([0, 2], [-1, 1], ["phishing", 0]):
+        res = adapter.run_adaptation(
+            drift_event={"drift_detected": True},
+            window_data={
+                "window_id": "w_bad_lbl",
+                "urls": ["https://www.wikipedia.org/wiki/Python", "http://192.168.1.50/login"],
+                "labels": bad_labels,
+            },
+            pipeline=model,
+        )
+        assert res["status"] == "failed"
+        assert res["updated"] is False
+        assert res["error"] is not None
+        assert res["model"] is model
+
+
+def test_analyst_verified_rollback_on_replay_failure(tmp_path, monkeypatch):
+    import os
+
+    model = _train_real_xgb_on_member1_features()
+    replay_path = tmp_path / "replay.json"
+    model_dir = tmp_path / "models"
+    updater = ModelUpdater(base_estimator=model, model_storage_dir=str(model_dir))
+    adapter = AdaptationPipeline(
+        config=AdaptationConfig(label_mode="analyst_verified", replay_buffer_path=str(replay_path)),
+        model_updater=updater,
+    )
+    real_replace = os.replace
+
+    def fail_replay_replace(src, dst):
+        if str(dst) == str(replay_path):
+            raise OSError("injected replay commit failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_replay_replace)
+    res = adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data={
+            "window_id": "w_av_rb",
+            "urls": ["https://www.wikipedia.org/wiki/Python", "http://192.168.1.50/login"],
+            "labels": [0, 1],
+        },
+        pipeline=model,
+    )
+    assert res["status"] == "failed"
+    assert res["updated"] is False
+    assert res["model"] is model
+    assert res["model_version"] == "v0"
+    assert updater.model is model
+    assert updater.current_version == "v0"
+    assert updater.version_counter == 0
+    assert len(adapter.replay_buffer) == 0
+    assert not (model_dir / "model_v1.joblib").exists()
+
+
+def test_pseudo_and_verified_modes_unchanged_regression():
+    model = _train_real_xgb_on_member1_features()
+    urls = ["https://safe.example.org/docs", "http://bad-login.test/verify"]
+
+    pseudo_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="pseudo"))
+    res_p_gt = pseudo_adapter.run_adaptation(
+        {"drift_detected": True}, {"window_id": "p1", "urls": urls, "labels": [0, 1]}, pipeline=model
+    )
+    assert res_p_gt["status"] == "failed"
+
+    res_p_ok = pseudo_adapter.run_adaptation(
+        {"drift_detected": True},
+        {"window_id": "p2", "urls": urls, "labels": None},
+        pipeline=model,
+        predict_proba=lambda X: np.array([[0.99, 0.01], [0.01, 0.99]])[:len(X)],
+    )
+    assert res_p_ok["status"] == "performed"
+
+    verified_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="verified"))
+    res_v = verified_adapter.run_adaptation(
+        {"drift_detected": True}, {"window_id": "v1", "urls": urls, "labels": [0, 1]}, pipeline=model
+    )
+    assert res_v["status"] == "skipped"
+    assert res_v["evaluation_accuracy"] is not None
+
+
+def test_commit_phase_replay_save_failure_rolls_back_committed_model(tmp_path, monkeypatch):
+    """T3: commit_staged_save raising AFTER commit_staged_update succeeds restores all state and files."""
+    model = _train_real_xgb_on_member1_features()
+    replay_path = tmp_path / "replay.json"
+    model_dir = tmp_path / "models"
+    updater = ModelUpdater(base_estimator=model, model_storage_dir=str(model_dir))
+    adapter = AdaptationPipeline(
+        config=AdaptationConfig(label_mode="analyst_verified", replay_buffer_path=str(replay_path)),
+        model_updater=updater,
+    )
+
+    commit_calls = []
+    orig_commit_model = updater.commit_staged_update
+
+    def tracked_commit_model(staged):
+        res = orig_commit_model(staged)
+        commit_calls.append(res["model_path"])
+        return res
+
+    monkeypatch.setattr(updater, "commit_staged_update", tracked_commit_model)
+    monkeypatch.setattr(
+        adapter.replay_buffer,
+        "commit_staged_save",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("commit_staged_save failed")),
+    )
+
+    res = adapter.run_adaptation(
+        drift_event={"drift_detected": True},
+        window_data={
+            "window_id": "w_commit_phase",
+            "urls": ["https://www.wikipedia.org/wiki/Python", "http://192.168.1.50/login"],
+            "labels": [0, 1],
+        },
+        pipeline=model,
+    )
+    assert len(commit_calls) == 1
+    assert res["status"] == "failed"
+    assert res["updated"] is False
+    assert res["model"] is model
+    assert res["model_version"] == "v0"
+    assert updater.model is model
+    assert updater.current_version == "v0"
+    assert updater.version_counter == 0
+    assert updater.sample_counts == {}
+    assert len(adapter.replay_buffer) == 0
+    assert not (model_dir / "model_v1.joblib").exists()
+    assert [p.name for p in tmp_path.glob("*.tmp")] == []
