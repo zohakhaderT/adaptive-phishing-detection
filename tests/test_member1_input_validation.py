@@ -1,0 +1,78 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from features.feature_extractor import FEATURE_COLUMNS, extract_features
+from models import predict as predictor
+
+
+@pytest.fixture(autouse=True)
+def reset_model_cache():
+    predictor._model = None
+    predictor._feature_columns = None
+    yield
+    predictor._model = None
+    predictor._feature_columns = None
+
+
+def test_dataframe_columns_are_reordered_to_canonical_order():
+    row = extract_features("https://example.com/login")
+    frame = pd.DataFrame([{key: row[key] for key in reversed(FEATURE_COLUMNS)}])
+    result = predictor._to_feature_dataframe(frame)
+    assert list(result.columns) == FEATURE_COLUMNS
+
+
+def test_dataframe_missing_feature_raises_clear_error():
+    frame = pd.DataFrame([{key: 1 for key in FEATURE_COLUMNS[:-1]}])
+    with pytest.raises(ValueError, match="missing required columns"):
+        predictor._to_feature_dataframe(frame)
+
+
+def test_mapping_missing_feature_raises_clear_error():
+    row = extract_features("https://example.com")
+    row.pop(FEATURE_COLUMNS[0])
+    with pytest.raises(ValueError, match="missing required columns"):
+        predictor._to_feature_dataframe(row)
+
+
+def test_empty_iterable_is_rejected():
+    with pytest.raises(ValueError, match="At least one"):
+        predictor._to_feature_dataframe([])
+
+
+def test_non_numeric_feature_is_rejected():
+    row = extract_features("https://example.com")
+    row[FEATURE_COLUMNS[0]] = "not-a-number"
+    with pytest.raises(ValueError, match="non-finite values"):
+        predictor._to_feature_dataframe(row)
+
+
+def test_non_finite_feature_is_rejected():
+    row = extract_features("https://example.com")
+    row[FEATURE_COLUMNS[0]] = np.inf
+    with pytest.raises(ValueError, match="non-finite values"):
+        predictor._to_feature_dataframe(row)
+
+
+def test_predict_label_rejects_out_of_range_threshold():
+    with pytest.raises(ValueError, match="threshold"):
+        predictor.predict_label("https://example.com", threshold=1.5)
+
+
+def test_root_cli_entrypoint_is_present():
+    from pathlib import Path
+    source = (Path(__file__).resolve().parents[1] / "predict_url.py").read_text(encoding="utf-8")
+    assert 'if __name__ == "__main__":' in source
+
+
+def test_training_label_conversion_uses_project_convention():
+    from models.train import _convert_raw_labels
+    raw = pd.Series([0, 1, 0, 1])
+    assert _convert_raw_labels(raw).tolist() == [1, 0, 1, 0]
+
+
+@pytest.mark.parametrize("labels", [[0, 2], [0, 1, 2], [0, None, 1], [0, 0]])
+def test_training_rejects_invalid_or_incomplete_raw_labels(labels):
+    from models.train import _convert_raw_labels
+    with pytest.raises(ValueError, match="Raw labels must contain both 0 and 1 only"):
+        _convert_raw_labels(pd.Series(labels))

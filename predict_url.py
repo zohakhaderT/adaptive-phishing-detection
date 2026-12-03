@@ -1,48 +1,32 @@
-from pathlib import Path
-import pandas as pd
-import xgboost as xgb
+"""Root-level URL prediction wrapper delegating to models.predict."""
 
-from features.feature_extractor import extract_features, FEATURE_COLUMNS
+from __future__ import annotations
+
+from pathlib import Path
+from models.predict import predict_proba_phishing
 
 PROJECT_DIR = Path(__file__).resolve().parent
-MODEL_PATH = PROJECT_DIR / "models" / "xgboost_grouped.json"
+MODEL_FOLDER = str(PROJECT_DIR / "models")
+MODEL_PATH = str(PROJECT_DIR / "models" / "xgboost_grouped.json")
 
-model = xgb.XGBClassifier()
-model.load_model(str(MODEL_PATH))
-
-# Validate feature names and their order
-model_features = list(model.feature_names_in_)
-
-if model_features != FEATURE_COLUMNS:
-    raise ValueError(
-        "Model features do not match shared FEATURE_COLUMNS."
-    )
+_model = None
+_feature_columns = None
 
 
-def predict_url(url):
-    features = extract_features(url)
-
-    input_df = pd.DataFrame(
-        [[features[col] for col in FEATURE_COLUMNS]],
-        columns=FEATURE_COLUMNS
-    )
-
-    prediction = int(model.predict(input_df)[0])
-    probabilities = model.predict_proba(input_df)[0]
-
+def predict_url(url: str) -> dict[str, object]:
+    """Score a single URL using the canonical models.predict API."""
+    p_phishing = float(predict_proba_phishing(url)[0])
+    is_phishing = p_phishing >= 0.5
+    confidence = p_phishing if is_phishing else (1.0 - p_phishing)
     return {
-        "url": url,
-        "prediction": "PHISHING" if prediction == 1 else "LEGITIMATE",
-        "model_confidence": round(
-            float(probabilities[prediction]) * 100, 2
-        )
+        "prediction": "PHISHING" if is_phishing else "LEGITIMATE",
+        "model_confidence": round(confidence * 100.0, 2),
     }
 
 
 if __name__ == "__main__":
     url = input("Enter a URL to check: ").strip()
-
-    if url:
-        print(predict_url(url))
-    else:
+    if not url:
         print("Please enter a URL.")
+    else:
+        print({"url": url, **predict_url(url)})
