@@ -41,7 +41,7 @@ class Config:
     feature_columns: str = "models/feature_columns.joblib"
     label_col: str | None = None
     phishing_label: int = 1          # label value that means phishing (confirm with Member 1)
-    window_size: int = 1000
+    window_size: int | None = None   # None = read stream.window_size from config.yaml
     n_windows: int = 12
     drift_start: int = 5             # first window with injected drift
     drift_kind: str = "sudden"       # sudden | gradual
@@ -60,6 +60,13 @@ class Config:
     log_predictions: str = "sample"  # all | sample | none
     publish: str = "adaptive"        # strategy whose logs the backend/dashboard read
 
+
+def resolve_config(cfg):
+    """Fill window_size from config.yaml (stream.window_size) unless it was set explicitly."""
+    if cfg.window_size is None:
+        from drift.config import load_drift_config
+        cfg.window_size = load_drift_config().window_size
+    return cfg
 
 # ------------------------------------------------------------------ data
 def find_label_col(df, wanted=None):
@@ -322,6 +329,7 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     cfg = Config(**{k: v for k, v in vars(args).items() if k in Config.__dataclass_fields__})
+    cfg = resolve_config(cfg)
     strategies = ["static", "periodic", "adaptive"] if args.strategy == "all" else [args.strategy]
     if args.demo:
         import xgboost as xgb

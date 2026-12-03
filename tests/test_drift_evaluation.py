@@ -228,3 +228,46 @@ def test_stable_stream_with_false_alarm_undefined_recall():
     assert metrics["detection_rate"] is None
     # F1 is undefined because recall is undefined
     assert metrics["f1_score"] is None
+
+
+def test_unsorted_records_recurring_episodes_delay():
+    """Verify episode identification and delay calculation are order-invariant by window_id."""
+    records = [
+        {"window_id": 6, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.4, "feature_psi": {}},
+        {"window_id": 2, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.1, "feature_psi": {}},
+        {"window_id": 4, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.0, "feature_psi": {}},
+        {"window_id": 1, "ground_truth_status": "stable", "drift_detected": False, "drift_score": 0.0, "feature_psi": {}},
+        {"window_id": 5, "ground_truth_status": "drifted", "drift_detected": False, "drift_score": 0.1, "feature_psi": {}},
+        {"window_id": 3, "ground_truth_status": "drifted", "drift_detected": True, "drift_score": 0.5, "feature_psi": {}},
+    ]
+
+    metrics = calculate_drift_metrics(records)
+    assert len(metrics["episodes"]) == 2
+    assert metrics["episode_delays"] == [1, 1]
+    assert metrics["mean_detection_delay"] == 1.0
+
+
+def test_evaluate_drift_lazy_matplotlib_error(monkeypatch, tmp_path):
+    """Verify F-30: importing evaluate_drift does not require matplotlib, and calling it without matplotlib raises a clear ImportError."""
+    import builtins
+    import importlib
+    import sys
+
+    import experiments.evaluate_drift as eval_mod
+
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", None)
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "matplotlib" or name.startswith("matplotlib."):
+            raise ImportError("No module named 'matplotlib'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    # Re-importing the module succeeds without matplotlib
+    importlib.reload(eval_mod)
+    with pytest.raises(ImportError, match="pip install -r requirements.txt"):
+        eval_mod.evaluate_and_visualize(output_dir=str(tmp_path))

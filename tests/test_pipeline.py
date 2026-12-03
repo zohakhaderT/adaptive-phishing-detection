@@ -107,3 +107,25 @@ def test_publish_flag_controls_top_level_logs(demo, tmp_path):
     mp.run_all(cfg(tmp_path, publish="static"), X, y, model, ["static", "adaptive"])
     rows = list(csv.DictReader(open(tmp_path / "drift_events.csv")))
     assert rows == []  # static does not monitor drift, so the published log is empty
+
+def test_window_size_comes_from_config_yaml(tmp_path, monkeypatch):
+    import drift.config as dc
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("stream:\n  window_size: 250\n", encoding="utf-8")
+    monkeypatch.setattr(dc, "DEFAULT_CONFIG_PATH", cfg_file)
+    assert mp.resolve_config(mp.Config()).window_size == 250
+    # an explicit value still wins
+    assert mp.resolve_config(mp.Config(window_size=100)).window_size == 100
+
+def test_payload_with_m5_labels_uses_project_convention():
+    """M5 converts labels once in load_dataset (1 = phishing), so M2's payload must get 'project'."""
+    from drift.schema import FEATURE_COLUMNS
+    from drift.stream_generator import generate_stream, window_to_adaptation_payload
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame(rng.integers(0, 50, size=(20, len(FEATURE_COLUMNS))), columns=FEATURE_COLUMNS)
+    df["label"] = [1, 0] * 10                      # already project convention
+    win = next(generate_stream(df, window_size=20, drift_type="none"))
+    payload = window_to_adaptation_payload(win, label_convention="project")
+    assert payload["labels"].tolist() == [1, 0] * 10          # unchanged
+    wrong = window_to_adaptation_payload(win, label_convention="raw_phiusiil")
+    assert wrong["labels"].tolist() == [0, 1] * 10            # would double-invert
