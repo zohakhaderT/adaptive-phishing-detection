@@ -703,3 +703,31 @@ def test_payload_conventions_give_opposite_outputs():
     proj = window_to_adaptation_payload(win, label_convention="project")
     assert raw["labels"].tolist() == [1, 0, 1, 0]
     assert proj["labels"].tolist() == [0, 1, 0, 1]
+
+def test_shifted_row_mask_matches_shifted_rows_after_shuffle():
+    """shifted_row_mask[i] must be True exactly for rows that came from the shifted copy,
+    even after shuffle_within_window reorders the rows."""
+    data = make_canonical_dataset(rows=100, seed=50)
+    data["url_length"] = data["url_length"] + 100          # large mean so the shift is clearly visible
+    data["source_row_id"] = range(100)
+    kwargs = dict(features_to_shift=["url_length"], shift_magnitude=2.0, random_seed=7)
+    shifted = synthesize_feature_shift(data, **kwargs)
+    base_by_id = data.set_index("source_row_id")["url_length"]
+    shifted_by_id = shifted.set_index("source_row_id")["url_length"]
+
+    windows = list(
+        generate_stream(
+            data, window_size=20, drift_type="gradual", drift_start_window=2,
+            drift_end_window=4, shuffle_within_window=True, **kwargs
+        )
+    )
+    saw_true = saw_false = False
+    for win in windows:
+        df, mask = win["data"], win["shifted_row_mask"]
+        assert len(mask) == len(df)
+        for i, (row_id, value) in enumerate(zip(df["source_row_id"], df["url_length"])):
+            expected = shifted_by_id[row_id] if mask[i] else base_by_id[row_id]
+            assert value == expected
+        saw_true |= any(mask)
+        saw_false |= not all(mask)
+    assert saw_true and saw_false
