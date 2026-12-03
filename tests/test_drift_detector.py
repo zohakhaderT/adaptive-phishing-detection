@@ -589,6 +589,15 @@ def test_schema_fallback_logs_warning_once_and_uses_m1_when_available(monkeypatc
     import types
     import drift.schema as drift_schema
 
+        # Force the fallback regardless of whether Member 1's real extractor is merged:
+    # an empty stand-in module has no FEATURE_COLUMNS, so the loader must fall back.
+    import sys
+    import features
+
+    empty_m1 = types.ModuleType("features.feature_extractor")
+    monkeypatch.setitem(sys.modules, "features.feature_extractor", empty_m1)
+    monkeypatch.setattr(features, "feature_extractor", empty_m1, raising=False)
+    
     # 1. Reset one-time warning flag and verify fallback logs warning exactly once across two loads
     monkeypatch.setattr(drift_schema, "_FALLBACK_WARNING_EMITTED", False)
     with caplog.at_level("WARNING", logger="drift.schema"):
