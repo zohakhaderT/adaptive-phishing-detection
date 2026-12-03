@@ -76,3 +76,21 @@ def test_training_rejects_invalid_or_incomplete_raw_labels(labels):
     from models.train import _convert_raw_labels
     with pytest.raises(ValueError, match="Raw labels must contain both 0 and 1 only"):
         _convert_raw_labels(pd.Series(labels))
+
+
+class TestSinglePredictUrlFormat:
+    """F-20: the root predict_url wrapper must not define its own output format."""
+
+    def test_root_predict_url_is_the_canonical_function(self):
+        import models.predict as canonical
+        import predict_url as root
+
+        assert root.predict_url is canonical.predict_url
+
+    def test_output_format_is_lowercase_label_and_unit_confidence(self):
+        from predict_url import predict_url
+
+        result = predict_url("https://www.google.com")
+        assert set(result) == {"prediction", "confidence"}
+        assert result["prediction"] in ("phishing", "legitimate")
+        assert 0.0 <= result["confidence"] <= 1.0

@@ -1,27 +1,22 @@
-"""Root-level URL prediction wrapper delegating to models.predict."""
+"""Root-level convenience wrapper around the canonical M1 inference API.
+
+This module intentionally contains no scoring logic and no output format of its
+own. ``predict_url`` is the *same function* as ``models.predict.predict_url`` and
+returns ``{"prediction": "phishing" | "legitimate", "confidence": float in [0, 1]}``.
+Integrations (M3, M4, M5) should import from ``models.predict`` directly.
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
-from models.predict import predict_proba_phishing
+
+from models.predict import predict_url
 
 PROJECT_DIR = Path(__file__).resolve().parent
 MODEL_FOLDER = str(PROJECT_DIR / "models")
 MODEL_PATH = str(PROJECT_DIR / "models" / "xgboost_grouped.json")
 
-_model = None
-_feature_columns = None
-
-
-def predict_url(url: str) -> dict[str, object]:
-    """Score a single URL using the canonical models.predict API."""
-    p_phishing = float(predict_proba_phishing(url)[0])
-    is_phishing = p_phishing >= 0.5
-    confidence = p_phishing if is_phishing else (1.0 - p_phishing)
-    return {
-        "prediction": "PHISHING" if is_phishing else "LEGITIMATE",
-        "model_confidence": round(confidence * 100.0, 2),
-    }
+__all__ = ["predict_url", "MODEL_FOLDER", "MODEL_PATH"]
 
 
 if __name__ == "__main__":

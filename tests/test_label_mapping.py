@@ -342,12 +342,13 @@ class TestModelPaths:
     )
     def test_predict_url_root_runs_end_to_end(self):
         """Root predict_url.predict_url must load and return a valid response."""
+        import models.predict as mp
         import predict_url as pu
-        pu._model = None
-        pu._feature_columns = None
+        mp._model = None
+        mp._feature_columns = None
 
         result = pu.predict_url("https://www.google.com")
         assert "prediction" in result
-        assert result["prediction"] in ("PHISHING", "LEGITIMATE")
-        assert "model_confidence" in result
-        assert 0.0 <= result["model_confidence"] <= 100.0
+        assert result["prediction"] in ("phishing", "legitimate")
+        assert "confidence" in result
+        assert 0.0 <= result["confidence"] <= 1.0
