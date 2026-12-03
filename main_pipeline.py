@@ -60,6 +60,9 @@ class Config:
     log_predictions: str = "sample"  # all | sample | none
     publish: str = "adaptive"        # strategy whose logs the backend/dashboard read
 
+    split_indices: str = "evaluation/split_indices.csv"   # M1's split file (row_index, baseline_split, grouped_split)
+    split_variant: str = "grouped"   # grouped | baseline
+    allow_leaky_stream: bool = False # NOT for the presentation: stream may include training rows
 
 def resolve_config(cfg):
     """Fill window_size from config.yaml (stream.window_size) unless it was set explicitly."""
@@ -100,7 +103,36 @@ def load_dataset(cfg):
                          f"Columns in file: {list(df.columns)}")
     return df[cols].astype(float), to_int_labels(df[label_col], cfg.phishing_label)
 
+TEST_SPLIT_NAMES = {"test", "heldout", "held_out", "held-out"}
 
+
+def heldout_indices(split_path, variant, total_rows):
+    """Row positions of the held-out test split in Member 1's split file."""
+    if variant not in ("grouped", "baseline"):
+        raise ValueError(f"split variant must be 'grouped' or 'baseline', got {variant!r}.")
+    path = Path(split_path)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Split file not found: {path}. Build it with Member 1's scripts. "
+            "(--allow-leaky-stream skips this check, but the stream may then include training rows.)")
+    sp = pd.read_csv(path)
+    col = f"{variant}_split"
+    for needed in ("row_index", col):
+        if needed not in sp.columns:
+            raise ValueError(f"{path} must have columns 'row_index' and '{col}'; found {list(sp.columns)}.")
+    is_test = sp[col].astype(str).str.strip().str.lower().isin(TEST_SPLIT_NAMES)
+    idx = np.sort(sp.loc[is_test, "row_index"].astype(int).to_numpy())
+    if len(idx) == 0:
+        raise ValueError(f"No held-out ('test') rows found in column '{col}' of {path}.")
+    if idx.min() < 0 or idx.max() >= total_rows:
+        raise ValueError(f"{path} refers to rows outside the dataset (dataset has {total_rows} rows).")
+    return idx
+
+
+def select_heldout(X, y, cfg):
+    """Keep only held-out rows so the stream never contains rows the model trained on."""
+    idx = heldout_indices(cfg.split_indices, cfg.split_variant, len(X))
+    return X.iloc[idx], y.iloc[idx]
 def build_stream_m2(X, y, cfg):
     """Windows from Member 2's generate_stream(). The label travels as an extra column
     that is never shifted, then is split off, so the window format stays {"id","X","y"}."""
@@ -316,13 +348,15 @@ def parse_args(argv=None):
     ap.add_argument("--strategy", default="all", choices=["static", "periodic", "adaptive", "all"])
     d = Config()
     for f in ("data", "model", "feature_columns", "label_col", "detector", "adaptation", "out_dir",
-              "log_predictions", "publish", "drift_kind", "stream"):
+              "log_predictions", "publish", "drift_kind", "stream","split_indices", "split_variant"):
         ap.add_argument("--" + f.replace("_", "-"), default=getattr(d, f))
     for f in ("phishing_label", "window_size", "n_windows", "drift_start", "seed",
               "retrain_every", "retrain_lookback", "min_labels"):
         ap.add_argument("--" + f.replace("_", "-"), type=int, default=getattr(d, f))
     for f in ("severity", "label_budget"):
         ap.add_argument("--" + f.replace("_", "-"), type=float, default=getattr(d, f))
+        ap.add_argument("--allow-leaky-stream", action="store_true", dest="allow_leaky_stream",
+                    help="do NOT restrict the stream to held-out rows (not for the presentation)")
     return ap.parse_args(argv)
 
 
@@ -344,8 +378,13 @@ def main(argv=None):
     else:
         X, y = load_dataset(cfg)
         base = ad.load_model(cfg.model)
-        print("Note: the stream is drawn from the full dataset, which M1's model may already have "
-              "seen in training. Ask M1 for the held-out test split to avoid leakage.")
+        if cfg.allow_leaky_stream:
+            print("WARNING: --allow-leaky-stream: the stream may include rows the model trained on. "
+                  "Results are NOT valid evidence.")
+        else:
+            X, y = select_heldout(X, y, cfg)
+            print(f"Stream drawn from held-out rows only ({cfg.split_variant}_split == test): "
+                  f"{len(X)} rows.")
     run_all(cfg, X, y, base, strategies)
     print(f"\nLogs written to {cfg.out_dir}/ (published: {cfg.publish})")
 

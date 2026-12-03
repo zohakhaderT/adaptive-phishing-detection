@@ -129,3 +129,52 @@ def test_payload_with_m5_labels_uses_project_convention():
     assert payload["labels"].tolist() == [1, 0] * 10          # unchanged
     wrong = window_to_adaptation_payload(win, label_convention="raw_phiusiil")
     assert wrong["labels"].tolist() == [0, 1] * 10            # would double-invert
+
+def _write_split(tmp_path, n=100, test_ids=range(70, 100), name="split_indices.csv"):
+    ids = set(test_ids)
+    df = pd.DataFrame({"row_index": range(n),
+                       "baseline_split": ["test" if i in ids else "train" for i in range(n)],
+                       "grouped_split": ["test" if i in ids else "train" for i in range(n)]})
+    path = tmp_path / name
+    df.to_csv(path, index=False)
+    return path
+
+
+def test_heldout_indices_reads_test_rows_from_m1_split_format(tmp_path):
+    path = _write_split(tmp_path)
+    assert mp.heldout_indices(path, "grouped", 100).tolist() == list(range(70, 100))
+    assert mp.heldout_indices(path, "baseline", 100).tolist() == list(range(70, 100))
+
+
+def test_heldout_indices_errors_are_clear(tmp_path):
+    with pytest.raises(FileNotFoundError, match="Split file not found"):
+        mp.heldout_indices(tmp_path / "missing.csv", "grouped", 100)
+    path = _write_split(tmp_path)
+    with pytest.raises(ValueError, match="grouped"):
+        mp.heldout_indices(path, "other", 100)
+    with pytest.raises(ValueError, match="outside the dataset"):
+        mp.heldout_indices(path, "grouped", 50)          # split refers to rows >= 50
+    bad = tmp_path / "bad.csv"
+    pd.DataFrame({"row_index": [0, 1], "split": ["train", "test"]}).to_csv(bad, index=False)
+    with pytest.raises(ValueError, match="must have columns"):
+        mp.heldout_indices(bad, "grouped", 2)
+    none_test = _write_split(tmp_path, test_ids=[], name="none.csv")
+    with pytest.raises(ValueError, match="No held-out"):
+        mp.heldout_indices(none_test, "grouped", 100)
+
+
+@pytest.mark.parametrize("stream", ["own", "m2"])
+def test_stream_contains_only_heldout_rows(tmp_path, stream):
+    """No stream row may come from the training split (row id is stored in url_length)."""
+    n = 400
+    split = _write_split(tmp_path, n=n, test_ids=range(100, 400))
+    X = pd.DataFrame({"url_length": np.arange(n, dtype=float), "num_dots": np.ones(n)})
+    y = pd.Series(np.arange(n) % 2)
+    cfg = mp.Config(window_size=50, n_windows=4, drift_start=99, stream=stream,
+                    split_indices=str(split), split_variant="grouped", seed=3)
+    Xh, yh = mp.select_heldout(X, y, cfg)
+    windows, _ = mp.build_stream(Xh, yh, cfg)
+    used = np.concatenate([w["X"]["url_length"].to_numpy() for w in windows]).astype(int)
+    train_ids = set(range(0, 100))
+    assert len(used) == 200
+    assert not (set(used.tolist()) & train_ids)
