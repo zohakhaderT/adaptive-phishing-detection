@@ -418,7 +418,7 @@ def window_to_adaptation_payload(
     labels: Sequence[Any] | pd.Series | None = None,
     url_column: str = "url",
     label_column: str = "label",
-    label_convention: str = "raw_phiusiil",
+    label_convention: str | None = None,
     keep_urls_for_shifted: bool = False,
     strict_features: bool = True,
 ) -> dict[str, Any]:
@@ -429,14 +429,17 @@ def window_to_adaptation_payload(
     feature order), optional `urls` (kept separate and never fabricated), and
     optional `labels` (`None` for unlabeled streams).
 
-    Label convention
+        Label convention
     ----------------
     - Raw PhiUSIIL CSVs use `0 = phishing, 1 = legitimate`.
     - The project / Member 3 convention uses `0 = legitimate, 1 = phishing`.
-    - `label_convention="raw_phiusiil"` (default) converts raw labels via
-      `(label == 0).astype(int)`. Pass `label_convention="project"` if the
-      input labels are already in project convention. Always emits project
-      convention `{0, 1}` labels (1 = phishing) or `None`.
+    - `label_convention` has NO default and is REQUIRED whenever labels exist
+      (an explicit `labels=` argument, or a `label` column in the window).
+      A wrong guess would silently invert every training label downstream.
+    - `"raw_phiusiil"` converts raw labels via `(label == 0).astype(int)`.
+      `"project"` keeps labels as they are (already 1 = phishing).
+    - Always emits project convention `{0, 1}` labels (1 = phishing) or `None`.
+    - Windows with no labels do not need the argument.
 
     URL consistency
     ---------------
@@ -451,7 +454,7 @@ def window_to_adaptation_payload(
     missing or unexpected feature dimensions, invalid label values/conventions,
     or mismatched auxiliary lengths.
     """
-    if label_convention not in VALID_LABEL_CONVENTIONS:
+    if label_convention is not None and label_convention not in VALID_LABEL_CONVENTIONS:
         raise ValueError(
             f"Invalid label_convention: {label_convention!r}. "
             f"Choose from {sorted(VALID_LABEL_CONVENTIONS)}."
@@ -546,6 +549,15 @@ def window_to_adaptation_payload(
     if not urls_consistent and not keep_urls_for_shifted:
         resolved_urls = None
 
+    has_labels = labels is not None or label_column in df.columns
+    if has_labels and label_convention is None:
+        raise ValueError(
+            "label_convention is required when labels are provided or the window "
+            "has a label column. Use 'raw_phiusiil' for raw PhiUSIIL labels "
+            "(0 = phishing, 1 = legitimate) or 'project' for labels already in "
+            "project convention (0 = legitimate, 1 = phishing)."
+        )
+    
     if labels is not None:
         if len(labels) != len(df):
             raise ValueError(

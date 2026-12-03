@@ -144,7 +144,7 @@ Validation rules enforced by `DriftConfig` and `detect_drift()`:
 ### 4.3 Stream-to-Adaptation Interface (`window_to_adaptation_payload`)
 `generate_stream` preserves the `"data"` DataFrame key for backward compatibility and also emits `"urls_consistent"` (`bool`) and `"shifted_row_mask"` (`list[bool]`). For downstream adaptation (Member 3 / Member 5), `drift/stream_generator.py` provides `window_to_adaptation_payload(window, ...)` which validates required/allowed window keys and canonical feature dimensions, and emits:
 `{"window_id", "start_index", "end_index", "features", "urls", "labels", "drift_type", "shift_ratio", "drift_status", "urls_consistent", "shifted_row_mask"}`.
-- **Label Convention (`label_convention`):** Raw PhiUSIIL CSVs encode `0 = phishing, 1 = legitimate`, whereas the project / Member 3 convention encodes `0 = legitimate, 1 = phishing`. `window_to_adaptation_payload` defaults to `label_convention="raw_phiusiil"` and converts labels via `(label == 0).astype(int)`. Pass `label_convention="project"` when labels are already in project convention. Labels are validated to contain strictly `{0, 1}` (raising `ValueError` otherwise), or `None` for unlabeled streams.
+- **Label Convention (`label_convention`):** Raw PhiUSIIL CSVs encode `0 = phishing, 1 = legitimate`, whereas the project / Member 3 convention encodes `0 = legitimate, 1 = phishing`. `window_to_adaptation_payload` requires label_convention whenever labels exist (no default). "raw_phiusiil" converts labels via (label == 0).astype(int)`. Pass `label_convention="project"` when labels are already in project convention. Labels are validated to contain strictly `{0, 1}` (raising `ValueError` otherwise), or `None` for unlabeled streams.
 - **URL Consistency (`urls_consistent`, `shifted_row_mask`):** When `generate_stream` applies `synthesize_feature_shift()` (`shifted_data=None`), the stored feature columns are perturbed while original `url` strings remain unchanged, so re-extracting features from `url` disagrees with stored features on 100% of shifted rows. To prevent downstream callers from treating mismatched URLs as feature-consistent, `urls_consistent` is set to `False` and `window_to_adaptation_payload` sets `urls=None` by default unless `keep_urls_for_shifted=True` is passed (in which case `urls_consistent` remains `False`). Unlabeled/URL-less streams yield `labels=None` / `urls=None`, and URLs are never fabricated from feature vectors.
 
 | Scenario | Distribution Behavior | Ground Truth Description | Primary Benchmark Purpose |
@@ -243,7 +243,7 @@ The evaluation pipeline produces three visual figures saved in `evaluation/resul
 - `drift.config.load_drift_config(config=None, *, overrides=None) -> DriftConfig`
 - `drift.stream_generator.generate_stream(data, window_size=None, drift_type="none", ..., config=None) -> Iterator[dict[str, Any]]`
 - `drift.drift_detector.detect_drift(reference_data, current_window, window_id, ..., config=None, enabled=None) -> dict[str, Any]`
-- `drift.stream_generator.window_to_adaptation_payload(window, *, feature_columns=None, urls=None, labels=None, url_column="url", label_column="label", label_convention="raw_phiusiil", keep_urls_for_shifted=False, strict_features=True) -> dict[str, Any]`
+- `drift.stream_generator.window_to_adaptation_payload(window, *, feature_columns=None, urls=None, labels=None, url_column="url", label_column="label", label_convention=None, keep_urls_for_shifted=False, strict_features=True) -> dict[str, Any]`
 
 > [!IMPORTANT]
 > Member 5 (`main_pipeline.py`) **must** read `window_size = load_drift_config().window_size` from `config.yaml` instead of hard-coding a window size of `1000`.
@@ -271,7 +271,7 @@ The evaluation pipeline produces three visual figures saved in `evaluation/resul
    - `urls_consistent` (`bool`), `shifted_row_mask` (`list[bool]`)
 
 ### 8.3 Label Convention & URL-Consistency Caveats
-- **Labels:** Raw PhiUSIIL CSVs use `0 = phishing, 1 = legitimate`. `window_to_adaptation_payload` defaults to `label_convention="raw_phiusiil"` and converts labels to project convention (`0 = legitimate, 1 = phishing`) automatically. Pass `label_convention="project"` if labels were already converted upstream. Non-`{0, 1}` values raise `ValueError`.
+- **Labels:** Raw PhiUSIIL CSVs use `0 = phishing, 1 = legitimate`. `window_to_adaptation_payload` requires label_convention when labels exist and converts raw labels to project convention. Pass `label_convention="project"` if labels were already converted upstream. Non-`{0, 1}` values raise `ValueError`.
 - **URLs:** In synthetically shifted windows, features are perturbed without regenerating URLs, so `urls_consistent` is `False` and `urls` is set to `None` by default (`keep_urls_for_shifted=False`). Member 3 must not assume `urls` matches `features` when `urls_consistent=False`.
 
 ### 8.4 Minimal Member 5 Integration Example
@@ -301,3 +301,4 @@ for window in generate_stream(stream_df, drift_type="sudden", config=cfg):
             predict_proba=predict_proba_fn,
         )
 ```
+# label_convention is required; a wrong value silently inverts all labels.

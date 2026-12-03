@@ -104,3 +104,13 @@ def test_calibration_script_runs_on_synthetic_fixture(tmp_path):
     assert report["windows_evaluated"] == 3
     assert (out_dir / "drift_calibration_results.csv").exists()
     assert (out_dir / "drift_calibration_report.json").exists()
+
+def test_payload_without_label_convention_fails_on_labelled_window():
+    from drift.stream_generator import window_to_adaptation_payload
+    import pytest
+    from tests.test_stream_generator import make_canonical_dataset  # or reuse the helper this file already uses
+    data = make_canonical_dataset(rows=20, seed=40)
+    data["label"] = [0, 1] * 10
+    win = next(generate_stream(data, window_size=20, drift_type="none"))
+    with pytest.raises(ValueError, match="label_convention"):
+        window_to_adaptation_payload(win)
