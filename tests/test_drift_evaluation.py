@@ -245,3 +245,29 @@ def test_unsorted_records_recurring_episodes_delay():
     assert len(metrics["episodes"]) == 2
     assert metrics["episode_delays"] == [1, 1]
     assert metrics["mean_detection_delay"] == 1.0
+
+
+def test_evaluate_drift_lazy_matplotlib_error(monkeypatch, tmp_path):
+    """Verify F-30: importing evaluate_drift does not require matplotlib, and calling it without matplotlib raises a clear ImportError."""
+    import builtins
+    import importlib
+    import sys
+
+    import experiments.evaluate_drift as eval_mod
+
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", None)
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "matplotlib" or name.startswith("matplotlib."):
+            raise ImportError("No module named 'matplotlib'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    # Re-importing the module succeeds without matplotlib
+    importlib.reload(eval_mod)
+    with pytest.raises(ImportError, match="pip install -r requirements.txt"):
+        eval_mod.evaluate_and_visualize(output_dir=str(tmp_path))

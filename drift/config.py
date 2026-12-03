@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import logging
 import math
 from pathlib import Path
 from typing import Any
@@ -25,9 +26,22 @@ import yaml
 
 from drift.schema import FEATURE_COLUMNS, validate_feature_list
 
+logger = logging.getLogger(__name__)
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config.yaml"
 VALID_AGGREGATION_METHODS = frozenset({"fraction_shifted", "mean", "max"})
+ALLOWED_PROJECT_KEYS = frozenset({"name", "random_seed"})
+ALLOWED_STREAM_KEYS = frozenset({"window_size"})
+ALLOWED_DRIFT_KEYS = frozenset({
+    "enabled",
+    "psi_feature_threshold",
+    "drift_score_threshold",
+    "bins",
+    "epsilon",
+    "aggregation_method",
+    "monitored_features",
+})
 
 
 def _is_int(value: Any) -> bool:
@@ -60,8 +74,11 @@ class DriftConfig:
             raise ValueError("drift.psi_feature_threshold must be a finite number >= 0.")
         self.psi_feature_threshold = float(self.psi_feature_threshold)
 
-        if not _is_number(self.drift_score_threshold) or not (0.0 <= float(self.drift_score_threshold) <= 1.0):
-            raise ValueError("drift.drift_score_threshold must be a finite number between 0 and 1.")
+        if not _is_number(self.drift_score_threshold) or not (0.0 < float(self.drift_score_threshold) <= 1.0):
+            raise ValueError(
+                "drift.drift_score_threshold must be a finite number between 0 and 1 "
+                "(strictly > 0; 0 would trigger drift on every window)."
+            )
         self.drift_score_threshold = float(self.drift_score_threshold)
 
         if not _is_int(self.bins) or self.bins < 2:
@@ -81,6 +98,14 @@ class DriftConfig:
             list(self.monitored_features),
             allow_custom_subset=False,
         )
+        if set(self.monitored_features) != set(FEATURE_COLUMNS):
+            omitted = [col for col in FEATURE_COLUMNS if col not in self.monitored_features]
+            logger.warning(
+                "drift.monitored_features is a subset of canonical FEATURE_COLUMNS (%d/%d); omitted=%s",
+                len(self.monitored_features),
+                len(FEATURE_COLUMNS),
+                omitted,
+            )
 
         if not _is_int(self.window_size) or self.window_size <= 0:
             raise ValueError("stream.window_size must be an integer > 0.")
@@ -103,6 +128,17 @@ def _parse_config_mapping(raw: Mapping[str, Any]) -> DriftConfig:
             raise ValueError(f"Configuration section '{sec_name}' must not be null.")
         if not isinstance(sec_val, Mapping):
             raise TypeError(f"Configuration section '{sec_name}' must be a mapping/dictionary.")
+
+    for sec_name, sec_val, allowed in (
+        ("project", project_section, ALLOWED_PROJECT_KEYS),
+        ("stream", stream_section, ALLOWED_STREAM_KEYS),
+        ("drift", drift_section, ALLOWED_DRIFT_KEYS),
+    ):
+        unknown_keys = sorted(set(sec_val.keys()) - allowed)
+        if unknown_keys:
+            raise ValueError(
+                f"Unknown key(s) in '{sec_name}' configuration section: {unknown_keys}"
+            )
 
     defaults = DriftConfig()
 

@@ -7,6 +7,7 @@ adaptation should be triggered.
 """
 
 from collections.abc import Mapping
+import logging
 from pathlib import Path
 from typing import Any
 import numpy as np
@@ -14,6 +15,8 @@ import pandas as pd
 
 from drift.config import DriftConfig, load_drift_config
 from drift.schema import FEATURE_COLUMNS, validate_feature_list
+
+logger = logging.getLogger(__name__)
 
 
 def _feature_psi(
@@ -231,6 +234,7 @@ def detect_drift(
         - drift_score: aggregate drift score according to aggregation_method
         - feature_psi: dictionary mapping feature names to their individual PSI scores
         - shifted_features: list of feature names whose PSI >= psi_feature_threshold
+        - monitored_features: list of canonical feature names monitored in this evaluation
         - mean_psi: arithmetic mean of PSI scores across all monitored features
         - max_psi: maximum PSI score observed across monitored features
         - thresholds: dictionary of configured threshold parameters
@@ -251,8 +255,16 @@ def detect_drift(
     if not isinstance(effective_enabled, bool):
         raise TypeError("enabled must be a boolean.")
 
-    if not 0.0 <= effective_drift_threshold <= 1.0:
-        raise ValueError("drift_score_threshold must be between 0 and 1.")
+    if (
+        isinstance(effective_drift_threshold, bool)
+        or not isinstance(effective_drift_threshold, (int, float))
+        or not np.isfinite(float(effective_drift_threshold))
+        or not 0.0 < float(effective_drift_threshold) <= 1.0
+    ):
+        raise ValueError(
+            "drift_score_threshold must be between 0 and 1 and strictly > 0 "
+            "(0 would flag every window as drift)."
+        )
 
     if effective_psi_threshold < 0:
         raise ValueError("psi_feature_threshold cannot be negative.")
@@ -272,11 +284,18 @@ def detect_drift(
     if reference_data.empty or current_window.empty:
         raise ValueError("Reference data and current window must not be empty.")
 
-    target_features = (
-        validate_feature_list(features, allow_custom_subset=True)
-        if features is not None
-        else list(cfg.monitored_features)
-    )
+    if features is not None:
+        target_features = validate_feature_list(features, allow_custom_subset=False)
+        if set(target_features) != set(FEATURE_COLUMNS):
+            omitted = [col for col in FEATURE_COLUMNS if col not in target_features]
+            logger.warning(
+                "detect_drift monitoring a subset of canonical FEATURE_COLUMNS (%d/%d); omitted=%s",
+                len(target_features),
+                len(FEATURE_COLUMNS),
+                omitted,
+            )
+    else:
+        target_features = list(cfg.monitored_features)
 
     missing_reference = [
         col for col in target_features if col not in reference_data.columns
@@ -303,6 +322,7 @@ def detect_drift(
             "drift_score": 0.0,
             "feature_psi": {},
             "shifted_features": [],
+            "monitored_features": list(target_features),
             "mean_psi": 0.0,
             "max_psi": 0.0,
             "thresholds": {
@@ -344,6 +364,7 @@ def detect_drift(
         "drift_score": round(float(drift_score), 4),
         "feature_psi": feature_psi,
         "shifted_features": shifted_features,
+        "monitored_features": list(target_features),
         "mean_psi": round(mean_psi, 4),
         "max_psi": round(max_psi, 4),
         "thresholds": {

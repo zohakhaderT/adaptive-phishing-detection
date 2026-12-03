@@ -10,7 +10,11 @@ definition matching Member 1's schema for standalone branch testing while
 from __future__ import annotations
 
 from collections.abc import Sequence
+import logging
 import pandas as pd
+
+logger = logging.getLogger(__name__)
+_FALLBACK_WARNING_EMITTED = False
 
 # Canonical 16 lexical URL features defined by Member 1 (`features/feature_extractor.py`).
 _FALLBACK_FEATURE_COLUMNS: list[str] = [
@@ -51,6 +55,7 @@ NON_FEATURE_COLUMNS: frozenset[str] = frozenset({
 
 def _load_canonical_feature_columns() -> tuple[list[str], str]:
     """Load canonical feature columns from Member 1's module if populated."""
+    global _FALLBACK_WARNING_EMITTED
     try:
         from features import feature_extractor as m1_extractor
 
@@ -59,6 +64,12 @@ def _load_canonical_feature_columns() -> tuple[list[str], str]:
             return list(cols), "features.feature_extractor"
     except ImportError:
         pass
+    if not _FALLBACK_WARNING_EMITTED:
+        logger.warning(
+            "Using fallback FEATURE_COLUMNS in drift.schema because "
+            "features.feature_extractor.FEATURE_COLUMNS is missing or empty."
+        )
+        _FALLBACK_WARNING_EMITTED = True
     return list(_FALLBACK_FEATURE_COLUMNS), "fallback_m1_schema"
 
 

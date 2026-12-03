@@ -18,11 +18,22 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-matplotlib.use("Agg")  # Non-interactive backend for headless execution
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+
+
+def _import_matplotlib_pyplot():
+    """Lazily import matplotlib.pyplot with Agg backend and an actionable error message."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")  # Non-interactive backend for headless execution
+        import matplotlib.pyplot as plt
+        return plt
+    except ImportError as exc:
+        raise ImportError(
+            "matplotlib is required to run visualizations in experiments/evaluate_drift.py. "
+            "Install dependencies via: pip install -r requirements.txt"
+        ) from exc
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -49,6 +60,7 @@ def evaluate_and_visualize(
     """
     Run full synthetic drift evaluation pipeline, generate charts, and save summaries.
     """
+    plt = _import_matplotlib_pyplot()
     cfg = load_drift_config(
         config,
         overrides={"window_size": window_size, "random_seed": seed},

@@ -507,12 +507,14 @@ def test_window_to_adaptation_payload_with_separate_urls_and_labels():
     data["url"] = [f"https://example{i}.com" for i in range(50)]
     win = next(generate_stream(data, window_size=50, drift_type="none"))
 
-    payload = window_to_adaptation_payload(win)
+    payload = window_to_adaptation_payload(win, label_convention="project")
     assert list(payload["features"].columns) == FEATURE_COLUMNS
     assert "label" not in payload["features"].columns
     assert "url" not in payload["features"].columns
     assert payload["urls"] == data["url"].tolist()
     assert payload["labels"].tolist() == data["label"].tolist()
+    assert payload["urls_consistent"] is True
+    assert payload["shifted_row_mask"] == [False] * 50
 
 
 def test_window_to_adaptation_payload_rejects_invalid_inputs():
@@ -542,3 +544,128 @@ def test_window_to_adaptation_payload_rejects_invalid_inputs():
     extra_dim_win = {**valid_win, "data": extra_df}
     with pytest.raises(ValueError, match="unexpected columns"):
         window_to_adaptation_payload(extra_dim_win)
+
+
+def test_window_to_adaptation_payload_inverts_raw_phiusiil_labels_by_default():
+    """Verify F-22: raw PhiUSIIL labels (0=phishing, 1=legitimate) invert to project convention (1=phishing)."""
+    data = make_canonical_dataset(rows=20, seed=12)
+    data["label"] = [0, 0, 1, 1] * 5
+    win = next(generate_stream(data, window_size=20, drift_type="none"))
+
+    payload = window_to_adaptation_payload(win)
+    assert payload["labels"].tolist() == [1, 1, 0, 0] * 5
+
+    # Explicit raw_phiusiil also inverts explicit labels argument
+    payload_arg = window_to_adaptation_payload(
+        next(generate_stream(make_canonical_dataset(rows=10, seed=13), window_size=10, drift_type="none")),
+        labels=[0, 1] * 5,
+        label_convention="raw_phiusiil",
+    )
+    assert payload_arg["labels"].tolist() == [1, 0] * 5
+
+
+def test_window_to_adaptation_payload_project_labels_passthrough():
+    """Verify F-22: labels already in project convention pass through unchanged."""
+    data = make_canonical_dataset(rows=20, seed=14)
+    data["label"] = [1, 0, 1, 0] * 5
+    win = next(generate_stream(data, window_size=20, drift_type="none"))
+
+    payload = window_to_adaptation_payload(win, label_convention="project")
+    assert payload["labels"].tolist() == [1, 0, 1, 0] * 5
+
+
+def test_window_to_adaptation_payload_rejects_invalid_labels_and_convention():
+    """Verify F-22: non-binary labels, NaNs, booleans, and bad conventions raise ValueError."""
+    data = make_canonical_dataset(rows=6, seed=15)
+    win = next(generate_stream(data, window_size=6, drift_type="none"))
+
+    for bad_labels in (
+        [0, 1, 2, 0, 1, 0],
+        [-1, 0, 1, 0, 1, 0],
+        [0, 1, 0.5, 1, 0, 1],
+        [0, 1, np.nan, 0, 1, 0],
+        ["phishing", "legit", "0", "1", "0", "1"],
+        [True, False, True, False, True, False],
+    ):
+        with pytest.raises(ValueError):
+            window_to_adaptation_payload(win, labels=bad_labels)
+
+    with pytest.raises(ValueError, match="label_convention"):
+        window_to_adaptation_payload(win, labels=[0, 1, 0, 1, 0, 1], label_convention="unknown")
+
+
+def test_window_to_adaptation_payload_unlabeled_returns_none():
+    """Verify F-22: labels=None and absent label column return None cleanly."""
+    data = make_canonical_dataset(rows=12, seed=16)
+    win = next(generate_stream(data, window_size=12, drift_type="none"))
+    payload = window_to_adaptation_payload(win, labels=None)
+    assert payload["labels"] is None
+
+
+def test_url_consistency_stable_vs_synthetically_shifted_windows():
+    """Verify F-23: stable windows keep URLs with urls_consistent=True; shifted windows drop URLs by default."""
+    data = make_canonical_dataset(rows=40, seed=21)
+    data["url"] = [f"https://site-{i}.example.com/path" for i in range(40)]
+    data["label"] = [0, 1] * 20
+
+    windows = list(
+        generate_stream(
+            data,
+            window_size=20,
+            drift_type="sudden",
+            drift_start_window=2,
+            random_seed=42,
+        )
+    )
+    stable_win, shifted_win = windows
+
+    assert stable_win["urls_consistent"] is True
+    assert stable_win["shifted_row_mask"] == [False] * 20
+    assert shifted_win["urls_consistent"] is False
+    assert shifted_win["shifted_row_mask"] == [True] * 20
+
+    stable_payload = window_to_adaptation_payload(stable_win)
+    assert stable_payload["urls_consistent"] is True
+    assert stable_payload["shifted_row_mask"] == [False] * 20
+    assert stable_payload["urls"] == data["url"].iloc[:20].tolist()
+
+    # Shifted window drops URLs by default so unshifted URLs are not paired with shifted features
+    shifted_payload = window_to_adaptation_payload(shifted_win)
+    assert shifted_payload["urls_consistent"] is False
+    assert shifted_payload["shifted_row_mask"] == [True] * 20
+    assert shifted_payload["urls"] is None
+
+    # Opting into keep_urls_for_shifted=True returns the URLs while still flagging urls_consistent=False
+    kept_payload = window_to_adaptation_payload(shifted_win, keep_urls_for_shifted=True)
+    assert kept_payload["urls_consistent"] is False
+    assert kept_payload["shifted_row_mask"] == [True] * 20
+    assert kept_payload["urls"] == data["url"].iloc[20:].tolist()
+
+
+def test_url_consistency_gradual_with_shuffle_tracks_shifted_row_mask():
+    """Verify F-23: gradual transitioning window tracks per-row shifted mask accurately even when shuffled."""
+    data = make_canonical_dataset(rows=40, seed=22)
+    data["url"] = [f"https://site-{i}.example.com" for i in range(40)]
+    data["source_row_id"] = range(40)
+
+    windows = list(
+        generate_stream(
+            data,
+            window_size=20,
+            drift_type="gradual",
+            drift_start_window=1,
+            drift_end_window=3,
+            shuffle_within_window=True,
+            random_seed=99,
+        )
+    )
+    # Window 1 has shift_ratio = 1 / 3 -> round(20/3) = 7 shifted rows, 13 base rows
+    w1 = windows[0]
+    assert w1["urls_consistent"] is False
+    assert len(w1["shifted_row_mask"]) == 20
+    assert sum(w1["shifted_row_mask"]) == 7
+
+    payload = window_to_adaptation_payload(w1)
+    assert payload["urls_consistent"] is False
+    assert payload["urls"] is None
+    assert payload["shifted_row_mask"] == w1["shifted_row_mask"]

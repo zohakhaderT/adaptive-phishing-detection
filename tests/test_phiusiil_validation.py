@@ -69,7 +69,11 @@ def test_phiusiil_validation_pending_on_missing_file(tmp_path):
     non_existent = str(tmp_path / "non_existent_phiusiil.csv")
     out_dir = str(tmp_path / "results")
 
-    res = run_phiusiil_drift_validation(data_path=non_existent, output_dir=out_dir)
+    res = run_phiusiil_drift_validation(
+        data_path=non_existent,
+        output_dir=out_dir,
+        split_indices_path=tmp_path / "split_indices.csv",
+    )
 
     assert res["status"] == "pending_dataset"
     assert "pending" in res["message"].lower() or "not found" in res["message"].lower()
@@ -77,12 +81,20 @@ def test_phiusiil_validation_pending_on_missing_file(tmp_path):
 
 
 def test_phiusiil_validation_execution_with_real_csv(tmp_path):
-    """Verify end-to-end execution of drift validation when dataset is provided."""
+    """Verify end-to-end execution of drift validation when dataset is provided (hermetic)."""
     rng = np.random.default_rng(42)
     n_rows = 3000
     df = pd.DataFrame({col: rng.integers(0, 50, n_rows) for col in FEATURE_COLUMNS})
     csv_path = tmp_path / "test_phiusiil.csv"
     df.to_csv(csv_path, index=False)
+
+    split_path = tmp_path / "split_indices.csv"
+    pd.DataFrame({
+        "row_index": np.arange(n_rows),
+        "baseline_split": ["train"] * 600 + ["test"] * (n_rows - 600),
+        "grouped_split": ["train"] * 600 + ["test"] * (n_rows - 600),
+    }).to_csv(split_path, index=False)
+
     out_dir = str(tmp_path / "results")
 
     res = run_phiusiil_drift_validation(
@@ -92,6 +104,7 @@ def test_phiusiil_validation_execution_with_real_csv(tmp_path):
         total_windows=5,
         drift_start_window=3,
         random_seed=42,
+        split_indices_path=split_path,
     )
 
     assert res["status"] == "completed"
@@ -148,7 +161,7 @@ def test_phiusiil_validation_enforces_held_out_split_and_prevents_train_leakage(
 
 
 def test_phiusiil_validation_refuses_unsplit_project_dataset(tmp_path):
-    """Verify full features.csv refuses to run when split_indices.csv is missing instead of inventing a split."""
+    """Verify full features.csv refuses to run when explicit split file is missing instead of inventing a split."""
     rng = np.random.default_rng(7)
     df = pd.DataFrame({col: rng.integers(0, 50, 1000) for col in FEATURE_COLUMNS})
     csv_path = tmp_path / "features.csv"
@@ -159,6 +172,7 @@ def test_phiusiil_validation_refuses_unsplit_project_dataset(tmp_path):
         output_dir=str(tmp_path / "out"),
         window_size=100,
         total_windows=5,
+        split_indices_path=tmp_path / "missing_split_indices.csv",
     )
     assert res["status"] == "pending_split"
     assert "split" in res["message"].lower()
@@ -177,3 +191,113 @@ def test_load_held_out_test_indices_rejects_invalid_splits():
     bad_oob = pd.DataFrame({"row_index": [0, 99], "split": ["train", "test"]})
     with pytest.raises(ValueError, match="out-of-bounds"):
         load_held_out_test_indices(bad_oob, total_rows=10)
+
+
+def test_load_held_out_test_indices_m1_dual_split_fixture(tmp_path):
+    """Verify F-24: Member 1 split_indices.csv format (row_index, baseline_split, grouped_split)."""
+    fixture = tmp_path / "m1_split_indices.csv"
+    fixture.write_text(
+        "\n".join([
+            "row_index,baseline_split,grouped_split",
+            "0,train,train",
+            "1,test,train",
+            "2,train,test",
+            "3,test,test",
+            "4,train,train",
+            "5,train,test",
+        ]),
+        encoding="utf-8",
+    )
+
+    grouped_test, grouped_train = load_held_out_test_indices(fixture, total_rows=6)
+    assert grouped_test == [2, 3, 5]
+    assert grouped_train == {0, 1, 4}
+
+    baseline_test, baseline_train = load_held_out_test_indices(
+        fixture, total_rows=6, split_variant="baseline"
+    )
+    assert baseline_test == [1, 3]
+    assert baseline_train == {0, 2, 4, 5}
+
+
+def test_load_held_out_test_indices_rejects_ambiguous_columns():
+    """Verify F-24: ambiguous or missing split variant columns fail with a clear error."""
+    both_generic = pd.DataFrame({
+        "row_index": [0, 1],
+        "split": ["train", "test"],
+        "partition": ["train", "test"],
+    })
+    with pytest.raises(ValueError, match="Ambiguous split columns"):
+        load_held_out_test_indices(both_generic, total_rows=2)
+
+    mixed_groups = pd.DataFrame({
+        "row_index": [0, 1],
+        "grouped_split": ["train", "test"],
+        "split": ["train", "test"],
+    })
+    with pytest.raises(ValueError, match="Ambiguous split columns"):
+        load_held_out_test_indices(mixed_groups, total_rows=2)
+
+    only_baseline = pd.DataFrame({
+        "row_index": [0, 1],
+        "baseline_split": ["train", "test"],
+    })
+    with pytest.raises(ValueError, match="split_variant='grouped'"):
+        load_held_out_test_indices(only_baseline, total_rows=2, split_variant="grouped")
+
+    with pytest.raises(ValueError, match="Invalid split_variant"):
+        load_held_out_test_indices(only_baseline, total_rows=2, split_variant="random")
+
+
+def test_phiusiil_validation_cli_split_variant_with_m1_fixture(tmp_path, monkeypatch):
+    """Verify F-24: CLI --split-variant defaults to grouped and supports baseline on M1 split files."""
+    from experiments import validate_phiusiil_drift as vpd
+
+    rng = np.random.default_rng(77)
+    n_rows = 1200
+    df = pd.DataFrame({col: rng.integers(0, 40, n_rows) for col in FEATURE_COLUMNS})
+    csv_path = tmp_path / "features.csv"
+    df.to_csv(csv_path, index=False)
+
+    # baseline has 800 test rows (indices 400..1199); grouped has 600 test rows (indices 600..1199)
+    split_path = tmp_path / "split_indices.csv"
+    pd.DataFrame({
+        "row_index": np.arange(n_rows),
+        "baseline_split": ["train"] * 400 + ["test"] * 800,
+        "grouped_split": ["train"] * 600 + ["test"] * 600,
+    }).to_csv(split_path, index=False)
+
+    out_grouped = tmp_path / "out_grouped"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "validate_phiusiil_drift.py",
+            "--data-path", str(csv_path),
+            "--split-indices", str(split_path),
+            "--output-dir", str(out_grouped),
+            "--window-size", "100",
+            "--total-windows", "4",
+        ],
+    )
+    vpd.main()
+    grouped_json = json.loads((out_grouped / "phiusiil_drift_validation.json").read_text(encoding="utf-8"))
+    assert grouped_json["stream_provenance"]["split_variant"] == "grouped"
+    assert grouped_json["stream_provenance"]["evaluation_rows_available"] == 600
+
+    out_baseline = tmp_path / "out_baseline"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "validate_phiusiil_drift.py",
+            "--data-path", str(csv_path),
+            "--split-indices", str(split_path),
+            "--split-variant", "baseline",
+            "--output-dir", str(out_baseline),
+            "--window-size", "100",
+            "--total-windows", "4",
+        ],
+    )
+    vpd.main()
+    baseline_json = json.loads((out_baseline / "phiusiil_drift_validation.json").read_text(encoding="utf-8"))
+    assert baseline_json["stream_provenance"]["split_variant"] == "baseline"
+    assert baseline_json["stream_provenance"]["evaluation_rows_available"] == 800

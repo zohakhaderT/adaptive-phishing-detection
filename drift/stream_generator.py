@@ -22,8 +22,15 @@ from drift.schema import (
 )
 
 REQUIRED_WINDOW_KEYS: frozenset[str] = frozenset({"window_id", "start_index", "end_index", "data"})
-OPTIONAL_WINDOW_KEYS: frozenset[str] = frozenset({"drift_type", "shift_ratio", "drift_status"})
+OPTIONAL_WINDOW_KEYS: frozenset[str] = frozenset({
+    "drift_type",
+    "shift_ratio",
+    "drift_status",
+    "urls_consistent",
+    "shifted_row_mask",
+})
 ALLOWED_WINDOW_KEYS: frozenset[str] = REQUIRED_WINDOW_KEYS | OPTIONAL_WINDOW_KEYS
+VALID_LABEL_CONVENTIONS: frozenset[str] = frozenset({"raw_phiusiil", "project"})
 
 
 def synthesize_feature_shift(
@@ -167,6 +174,8 @@ def generate_stream(
         - start_index: int
         - end_index: int
         - data: pd.DataFrame of size <= window_size
+        - urls_consistent: bool (False when any row in the window was synthetically shifted)
+        - shifted_row_mask: list[bool] (True for rows from shifted distribution)
         - drift_type: str (only when drift_type != "none")
         - shift_ratio: float (proportion of shifted samples in this window)
         - drift_status: str ("stable", "transitioning", "drifted")
@@ -215,6 +224,8 @@ def generate_stream(
                 "start_index": start,
                 "end_index": start + len(window) - 1,
                 "data": window,
+                "urls_consistent": True,
+                "shifted_row_mask": [False] * len(window),
             }
         return
 
@@ -306,6 +317,8 @@ def generate_stream(
     for start, window_id, window_len, shift_ratio, status, n_base, n_shifted in schedule:
         if n_shifted == 0:
             window = data.iloc[start : start + window_len].copy()
+            shifted_mask = [False] * len(window)
+            urls_consistent = True
         elif row_aligned:
             # Row-aligned shifted copy: baseline takes [start, start + n_base)
             # and shifted takes the disjoint complement [start + n_base, start + window_len).
@@ -315,6 +328,8 @@ def generate_stream(
                 base_slice = data.iloc[start : start + n_base].copy()
                 shift_slice = shifted_source.iloc[start + n_base : start + window_len].copy()
                 window = pd.concat([base_slice, shift_slice], ignore_index=True)
+            shifted_mask = [False] * n_base + [True] * n_shifted
+            urls_consistent = False
         else:
             # Independently supplied shifted dataset: consume sequential disjoint slices
             # (or explicit seeded sampling with replacement when opted in).
@@ -330,12 +345,17 @@ def generate_stream(
             else:
                 base_slice = data.iloc[start : start + n_base].copy()
                 window = pd.concat([base_slice, shift_slice], ignore_index=True)
+            shifted_mask = [False] * n_base + [True] * n_shifted
+            urls_consistent = True
 
         if shuffle_within_window:
-            window = window.sample(
-                frac=1.0,
-                random_state=int(rng.integers(0, 1_000_000)),
-            ).reset_index(drop=True)
+            order = (
+                pd.Series(np.arange(len(window)))
+                .sample(frac=1.0, random_state=int(rng.integers(0, 1_000_000)))
+                .to_numpy()
+            )
+            window = window.iloc[order].reset_index(drop=True)
+            shifted_mask = [shifted_mask[int(idx)] for idx in order]
 
         yield {
             "window_id": window_id,
@@ -345,7 +365,49 @@ def generate_stream(
             "drift_type": drift_type,
             "shift_ratio": round(float(shift_ratio), 4),
             "drift_status": status,
+            "urls_consistent": urls_consistent,
+            "shifted_row_mask": shifted_mask,
         }
+
+
+def _normalize_labels(
+    raw_labels: Sequence[Any] | pd.Series,
+    *,
+    index: pd.Index,
+    label_convention: str,
+) -> pd.Series:
+    """Validate binary {0, 1} labels and normalize to project convention (0=legitimate, 1=phishing)."""
+    if label_convention not in VALID_LABEL_CONVENTIONS:
+        raise ValueError(
+            f"Invalid label_convention: {label_convention!r}. "
+            f"Choose from {sorted(VALID_LABEL_CONVENTIONS)}."
+        )
+
+    series = (
+        raw_labels.copy()
+        if isinstance(raw_labels, pd.Series)
+        else pd.Series(list(raw_labels), index=index)
+    )
+    series.index = index
+
+    if pd.api.types.is_bool_dtype(series) or any(isinstance(v, bool) for v in series.tolist()):
+        raise ValueError("Labels must contain only integer values {0, 1}, not booleans.")
+
+    if series.isna().any():
+        raise ValueError("Labels must contain only {0, 1}; found missing/NaN values.")
+
+    numeric = pd.to_numeric(series, errors="coerce")
+    if numeric.isna().any():
+        raise ValueError("Labels must contain only {0, 1}; found non-numeric values.")
+
+    if ((numeric % 1) != 0).any() or (~numeric.isin([0, 1])).any():
+        invalid = sorted(set(numeric[~numeric.isin([0, 1]) | ((numeric % 1) != 0)].tolist()))
+        raise ValueError(f"Labels must contain only {{0, 1}}, found invalid values: {invalid}.")
+
+    labels_int = numeric.astype(int)
+    if label_convention == "raw_phiusiil":
+        return (labels_int == 0).astype(int)
+    return labels_int
 
 
 def window_to_adaptation_payload(
@@ -356,6 +418,8 @@ def window_to_adaptation_payload(
     labels: Sequence[Any] | pd.Series | None = None,
     url_column: str = "url",
     label_column: str = "label",
+    label_convention: str = "raw_phiusiil",
+    keep_urls_for_shifted: bool = False,
     strict_features: bool = True,
 ) -> dict[str, Any]:
     """
@@ -365,9 +429,34 @@ def window_to_adaptation_payload(
     feature order), optional `urls` (kept separate and never fabricated), and
     optional `labels` (`None` for unlabeled streams).
 
+    Label convention
+    ----------------
+    - Raw PhiUSIIL CSVs use `0 = phishing, 1 = legitimate`.
+    - The project / Member 3 convention uses `0 = legitimate, 1 = phishing`.
+    - `label_convention="raw_phiusiil"` (default) converts raw labels via
+      `(label == 0).astype(int)`. Pass `label_convention="project"` if the
+      input labels are already in project convention. Always emits project
+      convention `{0, 1}` labels (1 = phishing) or `None`.
+
+    URL consistency
+    ---------------
+    In synthetically shifted windows (`urls_consistent=False`), stored feature
+    vectors are perturbed while original URLs are unchanged, so re-extracting
+    features from those URLs would disagree with `features`. By default
+    (`keep_urls_for_shifted=False`), `urls` is set to `None` whenever
+    `urls_consistent` is `False`. Set `keep_urls_for_shifted=True` to retain the
+    unshifted URLs; `urls_consistent` remains `False` in the returned payload.
+
     Raises TypeError/ValueError for missing required fields, unknown window keys,
-    missing or unexpected feature dimensions, or mismatched auxiliary lengths.
+    missing or unexpected feature dimensions, invalid label values/conventions,
+    or mismatched auxiliary lengths.
     """
+    if label_convention not in VALID_LABEL_CONVENTIONS:
+        raise ValueError(
+            f"Invalid label_convention: {label_convention!r}. "
+            f"Choose from {sorted(VALID_LABEL_CONVENTIONS)}."
+        )
+
     if not isinstance(window, Mapping):
         raise TypeError("window must be a dictionary/mapping produced by generate_stream.")
 
@@ -395,6 +484,29 @@ def window_to_adaptation_payload(
         raise TypeError("window['data'] must be a pandas DataFrame.")
     if df.empty:
         raise ValueError("window['data'] must not be empty.")
+
+    if "shifted_row_mask" in window:
+        raw_mask = window["shifted_row_mask"]
+        if not isinstance(raw_mask, Sequence) or isinstance(raw_mask, (str, bytes)):
+            raise TypeError("window['shifted_row_mask'] must be a sequence of booleans.")
+        if len(raw_mask) != len(df):
+            raise ValueError(
+                f"shifted_row_mask length ({len(raw_mask)}) does not match window rows ({len(df)})."
+            )
+        shifted_row_mask = [bool(v) for v in raw_mask]
+    else:
+        is_shifted_window = (
+            window.get("drift_status") in {"drifted", "transitioning"}
+            or float(window.get("shift_ratio", 0.0)) > 0.0
+        )
+        shifted_row_mask = [is_shifted_window] * len(df)
+
+    if "urls_consistent" in window:
+        urls_consistent = window["urls_consistent"]
+        if not isinstance(urls_consistent, bool):
+            raise TypeError("window['urls_consistent'] must be a boolean.")
+    else:
+        urls_consistent = not any(shifted_row_mask)
 
     if feature_columns is not None:
         target_features = validate_feature_list(feature_columns, allow_custom_subset=True)
@@ -431,16 +543,25 @@ def window_to_adaptation_payload(
     else:
         resolved_urls = None
 
+    if not urls_consistent and not keep_urls_for_shifted:
+        resolved_urls = None
+
     if labels is not None:
         if len(labels) != len(df):
             raise ValueError(
                 f"labels length ({len(labels)}) does not match window rows ({len(df)})."
             )
-        resolved_labels = (
-            labels.copy() if isinstance(labels, pd.Series) else pd.Series(list(labels), index=features_df.index)
+        resolved_labels = _normalize_labels(
+            labels,
+            index=features_df.index,
+            label_convention=label_convention,
         )
     elif label_column in df.columns:
-        resolved_labels = df[label_column].copy()
+        resolved_labels = _normalize_labels(
+            df[label_column],
+            index=features_df.index,
+            label_convention=label_convention,
+        )
     else:
         resolved_labels = None
 
@@ -454,4 +575,6 @@ def window_to_adaptation_payload(
         "drift_type": window.get("drift_type", "none"),
         "shift_ratio": float(window.get("shift_ratio", 0.0)),
         "drift_status": window.get("drift_status", "stable"),
+        "urls_consistent": urls_consistent,
+        "shifted_row_mask": shifted_row_mask,
     }

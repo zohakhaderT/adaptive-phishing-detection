@@ -111,23 +111,38 @@ def validate_feature_schema(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     return cleaned_df, missing_features
 
 
+VALID_SPLIT_VARIANTS = frozenset({"baseline", "grouped"})
+
+
 def load_held_out_test_indices(
     split_source: str | Path | pd.DataFrame,
     total_rows: int,
+    *,
+    split_variant: str = "grouped",
 ) -> tuple[list[int], set[int]]:
     """
     Parse and validate Member 1's train/test split indices without inventing a split.
 
-    Supports either:
-    - A `split` / `partition` / `subset` column with values including 'train'/'test' (or 'held_out'/'eval'),
-      paired with an index column ('row_index', 'source_row_id', 'index', 'row_id') or row-aligned length.
+    Supports:
+    - Member 1's dual-variant format with `baseline_split` and/or `grouped_split`
+      (selected via `split_variant` in {'baseline', 'grouped'}, default 'grouped').
+    - A generic `split` / `partition` / `subset` column with values including
+      'train'/'test' (or 'held_out'/'eval'), paired with an index column
+      ('row_index', 'source_row_id', 'index', 'row_id') or row-aligned length.
     - A boolean `is_test` / `is_held_out` column.
+
+    Raises ValueError if the split column is missing or ambiguous.
 
     Returns
     -------
     tuple[list[int], set[int]]
         (ordered held-out test row indices, set of training row indices).
     """
+    if split_variant not in VALID_SPLIT_VARIANTS:
+        raise ValueError(
+            f"Invalid split_variant: {split_variant!r}. Choose from {sorted(VALID_SPLIT_VARIANTS)}."
+        )
+
     if isinstance(split_source, pd.DataFrame):
         split_df = split_source.copy()
     else:
@@ -163,14 +178,44 @@ def load_held_out_test_indices(
     if len(set(row_indices)) != len(row_indices):
         raise ValueError("split_indices contains duplicate row indices.")
 
-    split_col = next(
-        (c for c in ("split", "partition", "subset") if c in split_df.columns),
-        None,
-    )
-    bool_col = next(
-        (c for c in ("is_test", "is_held_out") if c in split_df.columns),
-        None,
-    )
+    variant_cols = [c for c in ("baseline_split", "grouped_split") if c in split_df.columns]
+    generic_cols = [c for c in ("split", "partition", "subset") if c in split_df.columns]
+    bool_cols = [c for c in ("is_test", "is_held_out") if c in split_df.columns]
+
+    present_groups = int(bool(variant_cols)) + int(bool(generic_cols)) + int(bool(bool_cols))
+    if present_groups > 1:
+        raise ValueError(
+            "Ambiguous split columns in split_indices: found conflicting column groups "
+            f"{variant_cols + generic_cols + bool_cols}."
+        )
+    if len(generic_cols) > 1:
+        raise ValueError(
+            f"Ambiguous split columns in split_indices: found multiple columns {generic_cols}."
+        )
+    if len(bool_cols) > 1:
+        raise ValueError(
+            f"Ambiguous boolean split columns in split_indices: found multiple columns {bool_cols}."
+        )
+
+    split_col: str | None = None
+    bool_col: str | None = None
+    if variant_cols:
+        target_variant_col = f"{split_variant}_split"
+        if target_variant_col not in split_df.columns:
+            raise ValueError(
+                f"Ambiguous or missing split variant: requested split_variant={split_variant!r} "
+                f"requires column '{target_variant_col}', but only {variant_cols} were found."
+            )
+        split_col = target_variant_col
+    elif generic_cols:
+        split_col = generic_cols[0]
+    elif bool_cols:
+        bool_col = bool_cols[0]
+    else:
+        raise ValueError(
+            "split_indices must contain 'baseline_split'/'grouped_split', "
+            "a 'split'/'partition'/'subset' column, or a boolean 'is_test'/'is_held_out' column."
+        )
 
     test_indices: list[int] = []
     train_indices: set[int] = set()
@@ -202,11 +247,6 @@ def load_held_out_test_indices(
                 test_indices.append(idx)
             else:
                 train_indices.add(idx)
-    else:
-        raise ValueError(
-            "split_indices must contain either a 'split'/'partition'/'subset' column "
-            "or a boolean 'is_test'/'is_held_out' column."
-        )
 
     if not test_indices:
         raise ValueError("split_indices contains zero held-out test rows.")
@@ -228,6 +268,7 @@ def run_phiusiil_drift_validation(
     *,
     split_indices_path: str | Path | None = None,
     split_indices: pd.DataFrame | None = None,
+    split_variant: str = "grouped",
     require_split: bool | None = None,
     config: DriftConfig | Mapping[str, Any] | str | Path | None = None,
 ) -> dict[str, Any]:
@@ -239,6 +280,11 @@ def run_phiusiil_drift_validation(
     the repository's full PhiUSIIL dataset without a valid split file so training
     rows cannot leak into drift evaluation streams.
     """
+    if split_variant not in VALID_SPLIT_VARIANTS:
+        raise ValueError(
+            f"Invalid split_variant: {split_variant!r}. Choose from {sorted(VALID_SPLIT_VARIANTS)}."
+        )
+
     cfg = load_drift_config(
         config,
         overrides={
@@ -343,6 +389,7 @@ def run_phiusiil_drift_validation(
         test_indices, train_indices = load_held_out_test_indices(
             resolved_split_source,
             total_rows=len(cleaned_df),
+            split_variant=split_variant,
         )
         eval_df = cleaned_df.iloc[test_indices].copy()
         held_out_only = True
@@ -444,6 +491,7 @@ def run_phiusiil_drift_validation(
         "stream_provenance": {
             "experiment_paradigm": "synthetic_covariate_shift_on_real_feature_samples_not_chronological",
             "split_source": split_label,
+            "split_variant": split_variant if resolved_split_source is not None else None,
             "held_out_only": held_out_only,
             "train_rows_excluded": len(train_indices),
             "evaluation_rows_available": len(eval_df),
@@ -482,6 +530,13 @@ def main():
         type=str,
         default=str(DEFAULT_SPLIT_INDICES_PATH),
         help="Path to Member 1's train/test split_indices.csv.",
+    )
+    parser.add_argument(
+        "--split-variant",
+        type=str,
+        default="grouped",
+        choices=["baseline", "grouped"],
+        help="Split column variant to use for Member 1 dual-split files (default: grouped).",
     )
     parser.add_argument(
         "--output-dir",
@@ -523,6 +578,7 @@ def main():
         total_windows=args.total_windows,
         random_seed=args.seed,
         split_indices_path=args.split_indices,
+        split_variant=args.split_variant,
         require_split=True,
         config=args.config,
     )

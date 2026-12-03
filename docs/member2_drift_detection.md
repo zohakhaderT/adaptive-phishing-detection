@@ -117,7 +117,7 @@ To maintain research rigor, Member 2 separates experiments into two distinct par
 - Bin edges $[e_1, \dots, e_{B-1}]$ are derived solely from reference data ($W_0$).
 - Stream windows ($W_t$) are evaluated strictly in forward order without back-propagating future statistics or looking ahead.
 - Labels (`label`) and row-tracking metadata (`source_row_id`) are excluded from PSI feature calculations.
-- **Held-Out Split Requirement (`experiments/validate_phiusiil_drift.py`):** Because the 235,795-row processed dataset (`data/processed/features.csv`) contains 207,667 exact duplicate feature rows, running drift evaluation on the unsplit dataset leaks Member 1's training rows into the stream. `validate_phiusiil_drift.py` enforces Member 1's `evaluation/split_indices.csv` (or explicit `split_indices` / `split_indices_path`) to filter strictly to held-out test rows, and refuses to run on `features.csv` if `evaluation/split_indices.csv` is missing rather than inventing a split.
+- **Held-Out Split Requirement (`experiments/validate_phiusiil_drift.py`):** Because the 235,795-row processed dataset (`data/processed/features.csv`) contains 207,667 exact duplicate feature rows, running drift evaluation on the unsplit dataset leaks Member 1's training rows into the stream. `validate_phiusiil_drift.py` enforces Member 1's `evaluation/split_indices.csv` (supporting M1's `row_index, baseline_split, grouped_split` format via `--split-variant {baseline,grouped}`, defaulting to `grouped`) or explicit `split_indices` / `split_indices_path` to filter strictly to held-out test rows, and refuses to run on `features.csv` if the split file is missing rather than inventing a split. Ambiguous split column combinations raise `ValueError`.
 
 ---
 
@@ -134,12 +134,18 @@ To maintain research rigor, Member 2 separates experiments into two distinct par
 When `shifted_data is None`, `synthesize_feature_shift()` perturbs default lexical evasion features (`url_length`, `path_length`, `query_length`, `num_dots`, `num_hyphens`, `num_percent_symbols`, `num_query_parameters`, `num_subdomains`) or a user-specified `features_to_shift` list, producing a row-aligned shifted copy. In transitioning windows (`0 < shift_ratio < 1`), baseline rows occupy `[start, start + n_base)` and shifted rows occupy the disjoint complement `[start + n_base, start + window_len)`, guaranteeing each source row appears exactly once without duplication or skipping. When an independent `shifted_data` DataFrame is provided, schema is validated against `data.columns` and shifted rows are drawn sequentially without replacement (raising `ValueError` if shorter than required unless `allow_shifted_replacement=True` is explicitly set).
 
 ### 4.2 Configuration Wiring (`config.yaml` & `drift/config.py`)
-`drift/config.py` (`load_drift_config`) loads and validates `project.random_seed`, `stream.window_size`, `drift.enabled`, `drift.psi_feature_threshold`, `drift.drift_score_threshold`, `drift.bins`, `drift.epsilon`, `drift.aggregation_method`, and `drift.monitored_features`. Both `detect_drift()`, `generate_stream()`, and the experiment scripts (`experiments/simulate_drift.py`, `experiments/evaluate_drift.py`, `experiments/validate_phiusiil_drift.py`) read from this configuration layer while allowing explicit call-site overrides.
+`drift/config.py` (`load_drift_config`) loads and validates `project.random_seed`, `stream.window_size`, `drift.enabled`, `drift.psi_feature_threshold`, `drift.drift_score_threshold`, `drift.bins`, `drift.epsilon`, `drift.aggregation_method`, and `drift.monitored_features`. Both `detect_drift()`, `generate_stream()`, and the experiment scripts (`experiments/simulate_drift.py`, `experiments/evaluate_drift.py`, `experiments/validate_phiusiil_drift.py`, `experiments/calibrate_drift_thresholds.py`) read from this configuration layer while allowing explicit call-site overrides.
+
+Validation rules enforced by `DriftConfig` and `detect_drift()`:
+- **Strict key validation:** Unknown keys in `project` (allowed: `name`, `random_seed`), `stream` (allowed: `window_size`), or `drift` (allowed: `enabled`, `psi_feature_threshold`, `drift_score_threshold`, `bins`, `epsilon`, `aggregation_method`, `monitored_features`) raise `ValueError` so typos such as `drift.psi_feature_treshold` fail fast instead of silently falling back to defaults. Other members' top-level sections in shared `config.yaml` (e.g. `model`, `adaptation`, `replay`) are left untouched.
+- **Strictly positive `drift_score_threshold`:** `drift_score_threshold <= 0` is rejected outright (`0.0 < drift_score_threshold <= 1.0`) because `PSI >= 0` implies `drift_score >= 0.0` on every window, which would trigger false drift on 100% of windows.
+- **Canonical `monitored_features`:** Must match the 16 canonical `FEATURE_COLUMNS` or an explicit non-empty subset of them; when a subset is used, a warning is logged and `detect_drift()` includes `"monitored_features"` in its returned dict.
 
 ### 4.3 Stream-to-Adaptation Interface (`window_to_adaptation_payload`)
-`generate_stream` preserves the `"data"` DataFrame key for backward compatibility. For downstream adaptation (Member 3 / Member 5), `drift/stream_generator.py` provides `window_to_adaptation_payload(window, ...)` which validates required/allowed window keys and canonical feature dimensions, and emits:
-`{"window_id", "start_index", "end_index", "features", "urls", "labels", "drift_type", "shift_ratio", "drift_status"}`.
-Unlabeled streams yield `labels=None`, and URLs are kept separate (`urls=None` if not supplied or present in a URL column; URLs are never fabricated from feature vectors).
+`generate_stream` preserves the `"data"` DataFrame key for backward compatibility and also emits `"urls_consistent"` (`bool`) and `"shifted_row_mask"` (`list[bool]`). For downstream adaptation (Member 3 / Member 5), `drift/stream_generator.py` provides `window_to_adaptation_payload(window, ...)` which validates required/allowed window keys and canonical feature dimensions, and emits:
+`{"window_id", "start_index", "end_index", "features", "urls", "labels", "drift_type", "shift_ratio", "drift_status", "urls_consistent", "shifted_row_mask"}`.
+- **Label Convention (`label_convention`):** Raw PhiUSIIL CSVs encode `0 = phishing, 1 = legitimate`, whereas the project / Member 3 convention encodes `0 = legitimate, 1 = phishing`. `window_to_adaptation_payload` defaults to `label_convention="raw_phiusiil"` and converts labels via `(label == 0).astype(int)`. Pass `label_convention="project"` when labels are already in project convention. Labels are validated to contain strictly `{0, 1}` (raising `ValueError` otherwise), or `None` for unlabeled streams.
+- **URL Consistency (`urls_consistent`, `shifted_row_mask`):** When `generate_stream` applies `synthesize_feature_shift()` (`shifted_data=None`), the stored feature columns are perturbed while original `url` strings remain unchanged, so re-extracting features from `url` disagrees with stored features on 100% of shifted rows. To prevent downstream callers from treating mismatched URLs as feature-consistent, `urls_consistent` is set to `False` and `window_to_adaptation_payload` sets `urls=None` by default unless `keep_urls_for_shifted=True` is passed (in which case `urls_consistent` remains `False`). Unlabeled/URL-less streams yield `labels=None` / `urls=None`, and URLs are never fabricated from feature vectors.
 
 | Scenario | Distribution Behavior | Ground Truth Description | Primary Benchmark Purpose |
 |---|---|---|---|
@@ -206,10 +212,92 @@ The evaluation pipeline produces three visual figures saved in `evaluation/resul
 2. **Unsupervised Nature:**
    - PSI detects changes in feature space $P(X)$, not label space $P(Y \mid X)$. A legitimate infrastructure change (e.g., enterprise migration to longer domain names or new content delivery networks) will trigger feature drift. Downstream integration with Member 3's verification gate is required to confirm whether retrained classifiers need promotion.
 
-3. **Threshold Calibration:**
+3. **Threshold Calibration & the 4-of-16 Rule (F-29):**
    - Standard empirical rules of thumb ($\text{PSI} < 0.10$: stable; $0.10 \le \text{PSI} < 0.20$: moderate shift; $\text{PSI} \ge 0.20$: significant shift) are adopted as default, but should be calibrated against domain-specific network baselines.
+   - **The 4-of-16 Rule:** With `aggregation_method="fraction_shifted"` and `drift_score_threshold=0.25` over the 16 canonical features, an alert requires $\lceil 0.25 \times 16 \rceil = 4$ monitored features to exceed `psi_feature_threshold=0.20`. Consequently, a strong attack that shifts only 1–3 lexical features (e.g., `url_length`, `path_length`, `num_digits`) yields `drift_score = 3/16 = 0.1875 < 0.25` and is missed unless a 4th feature crosses `0.20`.
+   - **Zero-Inflated / Heavy-Tailed `query_length` False Alarms:** On PhiUSIIL, `query_length` is ~97.4% zeros and heavy-tailed (max up to 515). With a small reference window (`ref_size=500`), if `unique_ref <= 10`, `_feature_psi` enters the categorical branch where any unseen positive query length falls into the empty-reference `unseen_cur_count` bin (smoothed only by `epsilon=1e-6`), producing high PSI (`mean_psi = 0.4763`, firing in 96/96 windows on unshuffled grouped test). If `unique_ref > 10`, all 10 deciles (`0%..90%`) collapse to `0.0`, triggering the uniform-width fallback over `[0, max]` where sparse/empty upper tail bins (`[494, 3, 0, 0, 2, 0, 0, 0, 0, 1]`) similarly spike against `epsilon=1e-6` (`28/93` stationary false alarms on baseline split `ref=500`; `18/96` on shuffled grouped `ref=500`). Increasing reference size reduces tail sparsity (`4/96` at `ref=2000`; `0/96` with the full training split).
+   - **Calibration Measurements (PhiUSIIL grouped held-out test, 96 windows of `W=500`, `shift_magnitude=1.5`; via `experiments/calibrate_drift_thresholds.py`):**
+
+| Aggregation Method | Threshold | Ref Size | Stationary FAR | TPR (3-Feature Shift) | TPR (8-Feature Shift) |
+|---|---|---|---|---|---|
+| `fraction_shifted` (current default) | `0.25` | `500` | `0.0000` | `0.4062` | `1.0000` |
+| `fraction_shifted` (current default) | `0.25` | `2000` | `0.0000` | `0.1146` | `1.0000` |
+| `fraction_shifted` (recommended) | `0.1875` | `2000` | `0.0000` | `1.0000` | `1.0000` |
+| `mean` (recommended) | `0.15` | `2000` | `0.0000` | `1.0000` | `1.0000` |
+| `mean` | `0.20` | `2000` | `0.0000` | `1.0000` | `1.0000` |
+| `max` | `0.25` | `500` | `0.1875` | `1.0000` | `1.0000` |
+| `max` | `0.50` | `2000` | `0.0000` | `1.0000` | `1.0000` |
+
+   - **Recommendation (defaults unchanged pending approval):** Keep `config.yaml` defaults (`fraction_shifted`, `0.25`) unchanged until approved, and consider either lowering `drift_score_threshold` to `0.1875` (3-of-16) / `0.15` or switching `aggregation_method` to `mean` (`0.15`–`0.20`) paired with a reference sample size `>= 2000`.
 
 4. **Cross-Member Integration Dependencies & Limitations:**
-   - **Shared Schema (`features/feature_extractor.py`):** Currently empty on `member2-drift`; `drift/schema.py` imports `FEATURE_COLUMNS` from `features.feature_extractor` when populated (on `member1-data-model-1`) and falls back to the identical 16-feature definition until merged.
-   - **Held-Out Split (`evaluation/split_indices.csv`):** Currently absent from the repository; Member 1 must export train/test split indices from `evaluation/grouped_evaluation.py` before full PhiUSIIL drift validation can run without leakage.
-   - **Real URLs for Adaptation:** `data/processed/features.csv` does not include raw URL strings; Member 3's `sample_selector.py` expects a valid `url` string per sample (currently handled in Member 5's `integration/m3_adapter.py` via placeholder URLs).
+   - **Shared Schema (`features/feature_extractor.py`):** Currently empty on `member2-drift`; `drift/schema.py` imports `FEATURE_COLUMNS` from `features.feature_extractor` when populated, logs a one-time warning when using the fallback, and falls back to the identical 16-feature definition until merged.
+   - **Held-Out Split (`evaluation/split_indices.csv`):** Member 1 exports `row_index, baseline_split, grouped_split`; `experiments/validate_phiusiil_drift.py` supports both variants via `--split-variant` (default `grouped`).
+   - **Real URLs for Adaptation:** `data/processed/features.csv` does not include raw URL strings, and synthetically shifted windows (`urls_consistent=False`) drop `urls` (`None`) by default so mismatched URLs are never paired with shifted features.
+
+---
+
+## 8. Integration Contract (Member 2 -> Member 3 / Member 5)
+
+### 8.1 Public API
+- `drift.config.load_drift_config(config=None, *, overrides=None) -> DriftConfig`
+- `drift.stream_generator.generate_stream(data, window_size=None, drift_type="none", ..., config=None) -> Iterator[dict[str, Any]]`
+- `drift.drift_detector.detect_drift(reference_data, current_window, window_id, ..., config=None, enabled=None) -> dict[str, Any]`
+- `drift.stream_generator.window_to_adaptation_payload(window, *, feature_columns=None, urls=None, labels=None, url_column="url", label_column="label", label_convention="raw_phiusiil", keep_urls_for_shifted=False, strict_features=True) -> dict[str, Any]`
+
+> [!IMPORTANT]
+> Member 5 (`main_pipeline.py`) **must** read `window_size = load_drift_config().window_size` from `config.yaml` instead of hard-coding a window size of `1000`.
+
+### 8.2 Input & Output Schemas
+
+1. **`load_drift_config()` -> `DriftConfig`:**
+   - Reads `project.random_seed`, `stream.window_size` (default `500`), and `drift.*` from `config.yaml` (or injected dict/path). Raises `ValueError` on unknown keys in `project`/`stream`/`drift` or invalid ranges (`drift_score_threshold <= 0`).
+
+2. **`generate_stream(data, ...)` yields window `dict[str, Any]`:**
+   - `window_id` (`int`, 1-based), `start_index` (`int`), `end_index` (`int`), `data` (`pd.DataFrame` of size `<= window_size`)
+   - `urls_consistent` (`bool`), `shifted_row_mask` (`list[bool]`)
+   - When `drift_type != "none"`: `drift_type` (`str`), `shift_ratio` (`float`), `drift_status` (`"stable" | "transitioning" | "drifted"`)
+
+3. **`detect_drift(reference_data, current_window, window_id, ...)` returns `dict[str, Any]`:**
+   - Input DataFrames must contain all `monitored_features` (canonical 16 `FEATURE_COLUMNS` by default, or an explicit canonical subset); non-feature columns (`label`, `url`, `source_row_id`) are ignored.
+   - Output keys: `drift_detected` (`bool`), `enabled` (`bool`), `window_id` (`int`), `drift_score` (`float`), `feature_psi` (`dict[str, float]`), `shifted_features` (`list[str]`), `monitored_features` (`list[str]`), `mean_psi` (`float`), `max_psi` (`float`), `thresholds` (`{"psi_feature_threshold": float, "drift_score_threshold": float}`), `aggregation_method` (`str`).
+
+4. **`window_to_adaptation_payload(window, ...)` returns `window_data` for Member 3:**
+   - `window_id` (`int`), `start_index` (`int`), `end_index` (`int`)
+   - `features` (`pd.DataFrame` with exact 16 canonical columns in `FEATURE_COLUMNS` order)
+   - `urls` (`list[str] | None` — `None` if absent or dropped due to `urls_consistent=False`)
+   - `labels` (`pd.Series` of ints in `{0, 1}` using **project convention: `0 = legitimate, 1 = phishing`**, or `None`)
+   - `drift_type` (`str`), `shift_ratio` (`float`), `drift_status` (`str`)
+   - `urls_consistent` (`bool`), `shifted_row_mask` (`list[bool]`)
+
+### 8.3 Label Convention & URL-Consistency Caveats
+- **Labels:** Raw PhiUSIIL CSVs use `0 = phishing, 1 = legitimate`. `window_to_adaptation_payload` defaults to `label_convention="raw_phiusiil"` and converts labels to project convention (`0 = legitimate, 1 = phishing`) automatically. Pass `label_convention="project"` if labels were already converted upstream. Non-`{0, 1}` values raise `ValueError`.
+- **URLs:** In synthetically shifted windows, features are perturbed without regenerating URLs, so `urls_consistent` is `False` and `urls` is set to `None` by default (`keep_urls_for_shifted=False`). Member 3 must not assume `urls` matches `features` when `urls_consistent=False`.
+
+### 8.4 Minimal Member 5 Integration Example
+
+```python
+from drift.config import load_drift_config
+from drift.drift_detector import detect_drift
+from drift.stream_generator import generate_stream, window_to_adaptation_payload
+
+cfg = load_drift_config()  # Uses stream.window_size (500), never hard-code 1000
+for window in generate_stream(stream_df, drift_type="sudden", config=cfg):
+    drift_event = detect_drift(
+        reference_data=reference_df,
+        current_window=window["data"],
+        window_id=window["window_id"],
+        config=cfg,
+    )
+    window_data = window_to_adaptation_payload(
+        window,
+        label_convention="raw_phiusiil",  # or "project" if already converted
+    )
+    if drift_event["drift_detected"]:
+        adaptation_pipeline.run_adaptation(
+            drift_event,
+            window_data,
+            pipeline=model_pipeline,
+            predict_proba=predict_proba_fn,
+        )
+```
