@@ -337,25 +337,50 @@ class ReplayBuffer:
         return self.commit_staged_save(temp_name, target_path)
 
     def load(self, filepath: Optional[str] = None) -> int:
-        """Load replay buffer entries from JSON."""
+        """Load replay entries safely without partially replacing current state."""
         source = filepath or self.storage_path
         if not source:
             raise ValueError("No storage path specified for replay buffer loading.")
 
         path = Path(source)
+
         if not path.exists():
             return 0
 
-        data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Malformed replay buffer JSON in '{path}' "
+                f"(line {exc.lineno}, column {exc.colno}): {exc.msg}"
+            ) from exc
+        except (UnicodeDecodeError, OSError) as exc:
+            raise ValueError(
+                f"Unable to read replay buffer file '{path}': {exc}"
+            ) from exc
+
         if not isinstance(data, list):
-            raise ValueError("Replay buffer file must contain a JSON list.")
+            raise ValueError(
+                f"Invalid replay buffer file '{path}': expected a JSON list, "
+                f"got {type(data).__name__}."
+            )
+
         staged = ReplayBuffer(
             capacity=self.capacity,
             storage_path=self.storage_path,
             allow_pseudo_labels=self.allow_pseudo_labels,
             feature_columns=self.feature_columns,
         )
-        loaded = staged.add_samples(data)
+
+        try:
+            loaded = staged.add_samples(data)
+        except Exception as exc:
+            raise ValueError(
+                f"Invalid replay buffer records in '{path}': {exc}"
+            ) from exc
+
+        # Replace current state only after successful loading.
         self._buffer = staged._buffer
         self._key_to_index = staged._key_to_index
+
         return loaded

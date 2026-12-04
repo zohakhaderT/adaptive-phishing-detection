@@ -4,6 +4,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
+# Repository root: parent of the adaptation package.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def resolve_repo_path(value: Optional[str]) -> Optional[str]:
+    """Resolve relative paths against the repository root."""
+    if value is None or not str(value).strip():
+        return value
+
+    path = Path(value).expanduser()
+
+    if not path.is_absolute():
+        path = REPO_ROOT / path
+
+    return str(path.resolve())
+
 
 @dataclass
 class AdaptationConfig:
@@ -72,6 +88,15 @@ class AdaptationConfig:
     max_review_queue_size: int = 1000
 
     def __post_init__(self) -> None:
+                # Resolve configured paths against the repository root.
+        for field_name in (
+            "model_storage_dir",
+            "replay_buffer_path",
+            "validation_data_path",
+        ):
+            value = getattr(self, field_name)
+            if value is not None and str(value).strip():
+                setattr(self, field_name, resolve_repo_path(value))
         if self.label_mode not in ("pseudo", "verified", "analyst_verified"):
             raise ValueError(
                 "label_mode must be 'pseudo', 'verified', or 'analyst_verified', "
@@ -116,7 +141,7 @@ def load_config_from_yaml(yaml_path: str = "config.yaml") -> AdaptationConfig:
     Missing files retain dataclass defaults. Invalid YAML or invalid configured
     values raise a clear error instead of silently reverting to defaults.
     """
-    path = Path(yaml_path)
+    path = Path(resolve_repo_path(yaml_path))
     cfg = AdaptationConfig()
     if not path.exists():
         return cfg
