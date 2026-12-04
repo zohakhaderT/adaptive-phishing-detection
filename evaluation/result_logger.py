@@ -42,7 +42,7 @@ class ResultLogger:
 
     def adaptation(self, window_id, updated, samples_used, version, seconds, status="", reason=""):
         self.adapt_rows.append([window_id, str(bool(updated)).lower(), samples_used,
-                                version, round(float(seconds), 4)])
+                                version, round(float(seconds), 4), status, reason])
 
     def model_version(self, version, f1=None):
         self.versions.setdefault(version, {"trained_at": _now(), "f1": f1})
@@ -78,7 +78,7 @@ class ResultLogger:
         write("drift_events.csv", ["window_id", "drift", "score", "timestamp", "f1",
                                    "affected_features"], self.drift_rows)
         write("adaptation_events.csv", ["window_id", "updated", "samples_used",
-                                        "model_version", "adaptation_seconds"], self.adapt_rows)
+                                        "model_version", "adaptation_seconds", "status", "reason"], self.adapt_rows)
         write("model_versions.csv", ["model_version", "trained_at", "f1"],
               [[v, d["trained_at"], "" if d["f1"] is None else round(d["f1"], 4)]
                for v, d in self.versions.items()])
