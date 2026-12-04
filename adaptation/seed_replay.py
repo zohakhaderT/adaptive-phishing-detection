@@ -39,8 +39,41 @@ def build_development_samples(features_path=DEFAULT_FEATURES, splits_path=DEFAUL
             "verification_method": "original_dataset_label", "split": "development",
             "validation_split": "development", "sample_id": f"development-row-{int(idx)}",
             "source": "PhiUSIIL_processed_features"})
-    if not counts[0] or not counts[1]: raise ValueError(f"Development partition must contain both classes; found {counts}.")
-    return samples, {str(k): v for k, v in counts.items()}
+        # Deduplicate before selection using the same precision as ReplayBuffer.
+    # Exclude feature vectors that occur with conflicting labels.
+    unique_by_key = {}
+    conflicting_keys = set()
+
+    for sample in samples:
+        key = ",".join(
+            f"{float(v):.17g}" for v in sample["features"]
+        )
+
+        if key not in unique_by_key:
+            unique_by_key[key] = sample
+        elif int(unique_by_key[key]["label"]) != int(sample["label"]):
+            conflicting_keys.add(key)
+
+    # Retain one representative of each unambiguous feature vector.
+    samples = [
+        sample
+        for key, sample in unique_by_key.items()
+        if key not in conflicting_keys
+    ]
+
+    safe_counts = {
+        c: sum(int(sample["label"]) == c for sample in samples)
+        for c in (0, 1)
+    }
+
+    if not safe_counts[0] or not safe_counts[1]:
+        raise ValueError(
+            f"Both classes must have unambiguous unique samples: {safe_counts}"
+        )
+
+    return samples, {
+        str(k): v for k, v in counts.items()
+    }
 
 def select_balanced(samples, capacity, seed=42):
     if capacity < 2: raise ValueError("Capacity must be at least 2.")

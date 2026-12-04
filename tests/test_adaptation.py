@@ -30,9 +30,10 @@ from features.feature_extractor import FEATURE_COLUMNS, extract_features
 
 @pytest.fixture(autouse=True)
 def _clean_default_pipeline():
-    reset_default_pipeline()
+    test_config = AdaptationConfig(validation_enabled=False)
+    reset_default_pipeline(config=test_config)
     yield
-    reset_default_pipeline()
+    reset_default_pipeline(config=test_config)
 
 
 def _train_real_xgb_on_member1_features() -> XGBClassifier:
@@ -1474,4 +1475,17 @@ def test_n2_confidently_wrong_candidate_is_rejected_by_trusted_validation(tmp_pa
     assert result["validation_result"]["candidate_metrics"]["balanced_accuracy"] == 0.0
     assert committed == []
     assert aborted == [True]
+    assert len(adapter.replay_buffer) == 0
+
+def test_pipeline_preserves_injected_empty_replay_buffer():
+    from adaptation.replay_buffer import ReplayBuffer
+
+    replay = ReplayBuffer(capacity=100)
+
+    adapter = AdaptationPipeline(
+        config=AdaptationConfig(),
+        replay_buffer=replay,
+    )
+
+    assert adapter.replay_buffer is replay
     assert len(adapter.replay_buffer) == 0
