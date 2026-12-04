@@ -218,7 +218,7 @@ def generate_stream(
             window = data.iloc[start : start + effective_window_size].copy()
             if shuffle_within_window:
                 rng = np.random.default_rng(effective_seed + (start // effective_window_size))
-                window.sample(frac=1.0, random_state=rng)
+                window = window.sample(frac=1.0, random_state=rng)
             yield {
                 "window_id": (start // effective_window_size) + 1,
                 "start_index": start,
