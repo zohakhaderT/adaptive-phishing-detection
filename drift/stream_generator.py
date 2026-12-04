@@ -218,7 +218,7 @@ def generate_stream(
             window = data.iloc[start : start + effective_window_size].copy()
             if shuffle_within_window:
                 rng = np.random.default_rng(effective_seed + (start // effective_window_size))
-                window = window.sample(frac=1.0, random_state=rng).reset_index(drop=True)
+                window.sample(frac=1.0, random_state=rng)
             yield {
                 "window_id": (start // effective_window_size) + 1,
                 "start_index": start,
@@ -327,7 +327,7 @@ def generate_stream(
             else:
                 base_slice = data.iloc[start : start + n_base].copy()
                 shift_slice = shifted_source.iloc[start + n_base : start + window_len].copy()
-                window = pd.concat([base_slice, shift_slice], ignore_index=True)
+                window = pd.concat([base_slice, shift_slice])
             shifted_mask = [False] * n_base + [True] * n_shifted
             urls_consistent = False
         else:
@@ -344,7 +344,7 @@ def generate_stream(
                 window = shift_slice
             else:
                 base_slice = data.iloc[start : start + n_base].copy()
-                window = pd.concat([base_slice, shift_slice], ignore_index=True)
+                window = pd.concat([base_slice, shift_slice])
             shifted_mask = [False] * n_base + [True] * n_shifted
             urls_consistent = True
 
@@ -354,7 +354,7 @@ def generate_stream(
                 .sample(frac=1.0, random_state=int(rng.integers(0, 1_000_000)))
                 .to_numpy()
             )
-            window = window.iloc[order].reset_index(drop=True)
+            window = window.iloc[order]
             shifted_mask = [shifted_mask[int(idx)] for idx in order]
 
         yield {
