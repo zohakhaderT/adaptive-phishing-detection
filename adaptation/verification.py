@@ -1,55 +1,97 @@
-"""Label verification handling module.
+"""Label validation and verification-provenance utilities.
 
-Separates verified samples from unverified samples. Ensures that uncertain or newly
-observed URLs are never automatically labeled or inferred from model confidence.
-Only human- or oracle-verified samples are allowed for training.
+Enforces the project-wide label convention:
+    0 = Legitimate
+    1 = Phishing
+
+Strictly separates verified ground-truth labels from pseudo-labels and
+unverified samples.
 """
 
+import math
 from typing import Any, Dict, List, Tuple
+
+LABEL_LEGITIMATE = 0
+LABEL_PHISHING = 1
+VALID_LABELS = (LABEL_LEGITIMATE, LABEL_PHISHING)
+
+
+def validate_label(label: Any) -> int:
+    """Validate and normalize a binary label to 0 (Legitimate) or 1 (Phishing)."""
+    if label is None or isinstance(label, bool):
+        raise ValueError(f"Invalid label {label!r}: expected 0 (Legitimate) or 1 (Phishing).")
+
+    if isinstance(label, float):
+        if math.isnan(label) or not math.isfinite(label) or not label.is_integer():
+            raise ValueError(f"Invalid label {label!r}: expected 0 or 1.")
+        val = int(label)
+    elif isinstance(label, int):
+        val = label
+    elif isinstance(label, str):
+        stripped = label.strip()
+        if stripped == "0":
+            val = LABEL_LEGITIMATE
+        elif stripped == "1":
+            val = LABEL_PHISHING
+        else:
+            raise ValueError(f"Invalid label string {label!r}: expected 0 or 1.")
+    else:
+        try:
+            fval = float(label)
+            if math.isnan(fval) or not fval.is_integer():
+                raise ValueError
+            val = int(fval)
+        except Exception as exc:
+            raise ValueError(f"Invalid label {label!r}: expected 0 or 1.") from exc
+
+    if val not in VALID_LABELS:
+        raise ValueError(f"Label must be 0 (Legitimate) or 1 (Phishing), got {val}.")
+    return val
 
 
 def is_sample_verified(sample: Dict[str, Any]) -> bool:
-    """Check if a sample record has a verified label.
-
-    A sample is considered verified only if it explicitly contains a verified flag
-    (e.g., `verified=True` or `verification_status="verified"`) AND a valid label.
-
-    Args:
-        sample: URL sample record.
-
-    Returns:
-        bool: True if verified with an existing label, False otherwise.
-    """
+    """Return True only when a sample carries an explicit verified ground-truth label."""
     if not isinstance(sample, dict):
         return False
 
-    # Check explicit verification flag
-    verified_flag = sample.get("verified")
-    status_flag = sample.get("verification_status")
+    if sample.get("is_pseudo_label", False) or sample.get("label_source") == "pseudo":
+        return False
 
-    is_verified = (verified_flag is True) or (status_flag == "verified")
+    is_verified = (sample.get("verified") is True) or (
+        sample.get("verification_status") == "verified"
+    )
+    if not is_verified:
+        return False
 
-    # A verified sample must also have an explicitly supplied label (0, 1, or category)
-    # Labels must NOT be None, and must NEVER be inferred from confidence scores.
-    has_label = ("label" in sample) and (sample["label"] is not None)
+    try:
+        validate_label(sample.get("label"))
+    except ValueError:
+        return False
+    return True
 
-    return is_verified and has_label
+
+def is_accepted_pseudo_label(sample: Dict[str, Any]) -> bool:
+    """Return True when a sample carries a confidence-filtered pseudo-label."""
+    if not isinstance(sample, dict):
+        return False
+    if sample.get("verified") is True:
+        return False
+    if not (
+        sample.get("is_pseudo_label") is True
+        and sample.get("label_source") == "pseudo"
+    ):
+        return False
+    try:
+        validate_label(sample.get("label"))
+    except ValueError:
+        return False
+    return True
 
 
 def separate_verified_samples(
     samples: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Separate a batch of incoming samples into verified and unverified collections.
-
-    Unverified samples are kept intact for review or manual labeling. No automatic
-    phishing labels are assigned to uncertain or unverified entries.
-
-    Args:
-        samples: List of sample dictionaries.
-
-    Returns:
-        Tuple[List[Dict], List[Dict]]: (verified_samples, unverified_samples)
-    """
+    """Separate verified ground-truth samples from unverified/pseudo samples."""
     verified: List[Dict[str, Any]] = []
     unverified: List[Dict[str, Any]] = []
 
@@ -57,15 +99,15 @@ def separate_verified_samples(
         if not isinstance(item, dict):
             continue
 
-        sample_record = dict(item)
-
-        if is_sample_verified(sample_record):
-            # Ensure verification metadata is normalized
-            sample_record["verified"] = True
-            verified.append(sample_record)
+        record = dict(item)
+        if is_sample_verified(record):
+            record["label"] = validate_label(record["label"])
+            record["verified"] = True
+            record["is_pseudo_label"] = False
+            record["label_source"] = "verified"
+            verified.append(record)
         else:
-            # Explicitly mark unverified so downstream trainers reject it if passed
-            sample_record["verified"] = False
-            unverified.append(sample_record)
+            record["verified"] = False
+            unverified.append(record)
 
     return verified, unverified

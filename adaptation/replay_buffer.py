@@ -1,148 +1,301 @@
-"""Replay buffer module for storing verified historical samples.
+"""Bounded, deduplicated replay buffer for drift-aware experience replay.
 
-Prevents catastrophic forgetting during model adaptation by maintaining a deduplicated,
-capacity-bounded pool of verified samples. Unverified samples are strictly prohibited.
-Supports local JSON persistence for inspection and recovery.
+Maintains verified historical samples and (optionally) high-confidence
+pseudo-labeled samples with strict provenance separation, 0/1 label validation,
+capacity management, evaluation-leakage guards, and compatible Member 1 features.
 """
 
 import json
+import os
+import tempfile
+from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
+
+from .feature_adapter import (
+    extract_sample_features,
+    normalize_feature_vector,
+    resolve_feature_columns,
+)
+from .verification import (
+    LABEL_LEGITIMATE,
+    LABEL_PHISHING,
+    is_accepted_pseudo_label,
+    is_sample_verified,
+    validate_label,
+)
 
 
 class ReplayBuffer:
-    """Bounded, deduplicated replay buffer for verified phishing and legitimate URLs."""
+    """Bounded, deduplicated replay buffer with verified/pseudo provenance."""
 
-    def __init__(self, capacity: int = 1000, storage_path: Optional[str] = None):
-        """Initialize replay buffer.
+    _EVAL_SPLITS = {"test", "eval", "evaluation", "holdout"}
 
-        Args:
-            capacity: Maximum number of samples the buffer can store.
-            storage_path: Optional file path for JSON persistence.
-        """
+    def __init__(
+        self,
+        capacity: int = 1000,
+        storage_path: Optional[str] = None,
+        allow_pseudo_labels: bool = True,
+        feature_columns: Optional[Sequence[str]] = None,
+    ):
         if capacity <= 0:
             raise ValueError(f"Capacity must be positive, got {capacity}")
 
-        self.capacity = capacity
+        self.capacity = int(capacity)
         self.storage_path = storage_path
+        self.allow_pseudo_labels = bool(allow_pseudo_labels)
+        self.feature_columns = (
+            list(feature_columns)
+            if feature_columns is not None
+            else resolve_feature_columns()
+        )
         self._buffer: List[Dict[str, Any]] = []
-        self._urls = set()
+        self._key_to_index: Dict[str, int] = {}
 
     def __len__(self) -> int:
         return len(self._buffer)
 
+    @classmethod
+    def _is_eval_sample(cls, sample: Dict[str, Any]) -> bool:
+        if sample.get("is_eval") is True or sample.get("eval_only") is True:
+            return True
+        split = str(sample.get("split", "")).strip().lower()
+        return split in cls._EVAL_SPLITS
+
+    def _dedup_key(self, sample: Dict[str, Any], features: Optional[List[float]]) -> str:
+        url = sample.get("url")
+        if isinstance(url, str) and url.strip():
+            return f"url:{url.strip()}"
+        if features is not None:
+            sig = ",".join(f"{v:.6g}" for v in features)
+            return f"feat:{sig}"
+        raise ValueError("Sample must provide a non-empty 'url' or 'features'.")
+
+    def _evict_one(self) -> None:
+        """Evict one sample: prefer evicting oldest pseudo-label before verified anchors."""
+        evict_idx = 0
+        for idx, rec in enumerate(self._buffer):
+            if rec.get("is_pseudo_label", False) or not rec.get("verified", False):
+                evict_idx = idx
+                break
+        self._buffer.pop(evict_idx)
+        self._rebuild_index()
+
+    def _rebuild_index(self) -> None:
+        self._key_to_index = {
+            rec["_dedup_key"]: idx for idx, rec in enumerate(self._buffer)
+        }
+
     def add_sample(self, sample: Dict[str, Any]) -> bool:
-        """Add a single verified sample to the replay buffer.
-
-        Args:
-            sample: Sample dictionary containing 'url', 'label', and 'verified'=True.
-
-        Returns:
-            bool: True if sample was added, False if duplicate or rejected.
-
-        Raises:
-            ValueError: If sample is not verified or lacks a label.
-        """
+        """Add a verified or accepted pseudo-labeled sample to the replay buffer."""
         if not isinstance(sample, dict):
             raise ValueError("Sample must be a dictionary.")
 
-        # Replay buffer strictly accepts verified samples only
-        if not sample.get("verified", False):
+        if self._is_eval_sample(sample):
             raise ValueError(
-                f"Cannot insert unverified sample into ReplayBuffer: {sample.get('url')}"
+                f"Refusing evaluation/test sample in ReplayBuffer to prevent leakage: {sample.get('url')}"
             )
 
-        if "label" not in sample or sample["label"] is None:
-            raise ValueError("Sample must contain a non-null label.")
+        verified = is_sample_verified(sample)
+        accepted_pseudo = self.allow_pseudo_labels and is_accepted_pseudo_label(sample)
 
-        url = sample.get("url", "").strip()
-        if not url:
-            raise ValueError("Sample URL cannot be empty.")
+        if not verified and not accepted_pseudo:
+            raise ValueError(
+                f"Cannot insert unverified/uncertain sample into ReplayBuffer: {sample.get('url')}"
+            )
 
-        # Avoid duplicates
-        if url in self._urls:
-            return False
+        label = validate_label(sample.get("label"))
 
-        # If at capacity, remove the oldest sample (FIFO eviction)
-        if len(self._buffer) >= self.capacity:
-            oldest = self._buffer.pop(0)
-            self._urls.discard(oldest.get("url"))
+        url_raw = sample.get("url")
+        url = url_raw.strip() if isinstance(url_raw, str) and url_raw.strip() else None
 
-        stored_record = {
+        cols = (
+            list(sample["feature_columns"])
+            if sample.get("feature_columns")
+            else self.feature_columns
+        )
+        if sample.get("features") is not None:
+            features = normalize_feature_vector(sample["features"], cols)
+        elif url is not None:
+            features = extract_sample_features({"url": url}, cols)
+        else:
+            raise ValueError("Sample must contain 'url' or 'features'.")
+
+        key = self._dedup_key({"url": url}, features)
+
+        record = {
             "url": url,
-            "label": sample["label"],
-            "features": sample.get("features"),
+            "label": label,
+            "features": features,
+            "feature_columns": list(cols),
             "window_id": sample.get("window_id"),
-            "sample_type": sample.get("sample_type", "historical_verified"),
-            "transformation_metadata": sample.get("transformation_metadata"),
-            "verified": True,
+            "verified": bool(verified),
+            "is_pseudo_label": bool(not verified),
+            "label_source": "verified" if verified else "pseudo",
+            "confidence": sample.get("confidence"),
+            "sample_type": "replay",
+            "_dedup_key": key,
         }
 
-        self._buffer.append(stored_record)
-        self._urls.add(url)
+        if key in self._key_to_index:
+            existing_idx = self._key_to_index[key]
+            existing = self._buffer[existing_idx]
+            # Upgrade pseudo-label to verified ground truth if the same sample is verified later.
+            if verified and not existing.get("verified", False):
+                self._buffer[existing_idx] = record
+                return True
+            return False
+
+        if len(self._buffer) >= self.capacity:
+            self._evict_one()
+
+        self._key_to_index[key] = len(self._buffer)
+        self._buffer.append(record)
         return True
 
+    def snapshot_state(self) -> List[Dict[str, Any]]:
+        """Return an isolated snapshot for coordinating a pipeline transaction."""
+        return deepcopy(self._buffer)
+
+    def restore_state(self, snapshot: List[Dict[str, Any]]) -> None:
+        """Restore a previously captured replay state and rebuild its index."""
+        self._buffer = deepcopy(snapshot)
+        for rec in self._buffer:
+            if "_dedup_key" not in rec:
+                rec["_dedup_key"] = self._dedup_key(rec, rec.get("features"))
+        self._rebuild_index()
+
     def add_samples(self, samples: List[Dict[str, Any]]) -> int:
-        """Add multiple verified samples.
+        """Add multiple eligible samples atomically, returning inserted/upgraded count."""
+        snapshot = self.snapshot_state()
+        added = 0
+        try:
+            for item in samples:
+                if self.add_sample(item):
+                    added += 1
+        except Exception:
+            self.restore_state(snapshot)
+            raise
+        return added
 
-        Args:
-            samples: List of verified sample dictionaries.
+    def get_samples(
+        self,
+        limit: Optional[int] = None,
+        exclude_urls: Optional[Iterable[str]] = None,
+        feature_columns: Optional[Sequence[str]] = None,
+        balanced: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve eligible replay samples, optionally excluding current-window URLs."""
+        excluded: Set[str] = {
+            u.strip() for u in (exclude_urls or []) if isinstance(u, str) and u.strip()
+        }
+        expected_cols = list(feature_columns) if feature_columns is not None else None
 
-        Returns:
-            int: Number of samples successfully added.
-        """
-        added_count = 0
-        for s in samples:
-            if self.add_sample(s):
-                added_count += 1
-        return added_count
+        eligible: List[Dict[str, Any]] = []
+        for rec in self._buffer:
+            url = rec.get("url")
+            if url and url in excluded:
+                continue
+            if expected_cols is not None and rec.get("feature_columns") != expected_cols:
+                # Re-extract from URL if feature schema differs and URL is available
+                if url:
+                    re_feats = extract_sample_features({"url": url}, expected_cols)
+                    copy_rec = {k: v for k, v in rec.items() if k != "_dedup_key"}
+                    copy_rec["features"] = re_feats
+                    copy_rec["feature_columns"] = list(expected_cols)
+                    copy_rec["sample_type"] = "replay"
+                    eligible.append(copy_rec)
+                continue
+            copy_rec = {k: v for k, v in rec.items() if k != "_dedup_key"}
+            copy_rec["sample_type"] = "replay"
+            eligible.append(copy_rec)
 
-    def get_samples(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
-        """Retrieve stored samples up to an optional limit.
+        if limit is None or limit >= len(eligible):
+            return eligible
+        if limit <= 0:
+            return []
 
-        Args:
-            limit: Maximum number of samples to retrieve (None returns all).
+        if not balanced:
+            return eligible[-limit:]
 
-        Returns:
-            List[Dict[str, Any]]: Copies of stored samples.
-        """
-        if limit is None or limit >= len(self._buffer):
-            return [dict(s) for s in self._buffer]
-        return [dict(s) for s in self._buffer[-limit:]]
+        # Balanced selection across class 0 (Legitimate) and class 1 (Phishing),
+        # preferring verified samples and more recent entries.
+        legit = [r for r in eligible if r["label"] == LABEL_LEGITIMATE]
+        phish = [r for r in eligible if r["label"] == LABEL_PHISHING]
+        legit.sort(key=lambda r: (bool(r.get("verified")),), reverse=False)
+        phish.sort(key=lambda r: (bool(r.get("verified")),), reverse=False)
+
+        half = limit // 2
+        take_legit = legit[-half:] if half > 0 else []
+        take_phish = phish[-(limit - len(take_legit)) :]
+        selected = take_legit + take_phish
+
+        if len(selected) < limit:
+            used_ids = {id(r) for r in selected}
+            remainder = [r for r in eligible if id(r) not in used_ids]
+            selected.extend(remainder[-(limit - len(selected)) :])
+
+        return selected[:limit]
 
     def clear(self) -> None:
-        """Clear all samples from the buffer."""
+        """Clear all stored replay samples."""
         self._buffer.clear()
-        self._urls.clear()
+        self._key_to_index.clear()
 
-    def save(self, filepath: Optional[str] = None) -> str:
-        """Persist buffer contents to a local JSON file.
-
-        Args:
-            filepath: Destination file path. Defaults to self.storage_path.
-
-        Returns:
-            str: Path to saved file.
-        """
+    def stage_save(self, filepath: Optional[str] = None) -> tuple[str, Path]:
+        """Serialize replay buffer to a temporary file without modifying the target."""
         target = filepath or self.storage_path
         if not target:
             raise ValueError("No storage path specified for replay buffer saving.")
 
         path = Path(target)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(self._buffer, f, indent=2)
-        return str(path)
+        serializable = [
+            {k: v for k, v in rec.items() if k != "_dedup_key"} for rec in self._buffer
+        ]
+        temp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=str(path.parent),
+                prefix=f".{path.name}.", suffix=".tmp", delete=False
+            ) as handle:
+                temp_name = handle.name
+                json.dump(serializable, handle, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            return temp_name, path
+        except Exception:
+            if temp_name and os.path.exists(temp_name):
+                os.unlink(temp_name)
+            raise
+
+    @staticmethod
+    def commit_staged_save(temp_name: str, target_path: Path) -> str:
+        """Atomically replace target_path with staged temp file, cleaning up on error."""
+        try:
+            os.replace(temp_name, target_path)
+            temp_name = ""
+        finally:
+            if temp_name and os.path.exists(temp_name):
+                os.unlink(temp_name)
+        return str(target_path)
+
+    @staticmethod
+    def abort_staged_save(staged: Optional[tuple[str, Path]]) -> None:
+        """Remove a staged temporary replay file without touching the target."""
+        if not staged:
+            return
+        temp_name = staged[0]
+        if temp_name and os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+    def save(self, filepath: Optional[str] = None) -> str:
+        """Persist replay buffer to JSON atomically via staging + os.replace."""
+        temp_name, target_path = self.stage_save(filepath)
+        return self.commit_staged_save(temp_name, target_path)
 
     def load(self, filepath: Optional[str] = None) -> int:
-        """Load samples from a local JSON file into the buffer.
-
-        Args:
-            filepath: Source file path. Defaults to self.storage_path.
-
-        Returns:
-            int: Number of loaded samples.
-        """
+        """Load replay buffer entries from JSON."""
         source = filepath or self.storage_path
         if not source:
             raise ValueError("No storage path specified for replay buffer loading.")
@@ -151,12 +304,16 @@ class ReplayBuffer:
         if not path.exists():
             return 0
 
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        self.clear()
-        count = 0
-        for item in data:
-            if self.add_sample(item):
-                count += 1
-        return count
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            raise ValueError("Replay buffer file must contain a JSON list.")
+        staged = ReplayBuffer(
+            capacity=self.capacity,
+            storage_path=self.storage_path,
+            allow_pseudo_labels=self.allow_pseudo_labels,
+            feature_columns=self.feature_columns,
+        )
+        loaded = staged.add_samples(data)
+        self._buffer = staged._buffer
+        self._key_to_index = staged._key_to_index
+        return loaded

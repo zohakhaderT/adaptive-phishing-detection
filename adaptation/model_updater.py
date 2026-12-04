@@ -1,200 +1,460 @@
-"""Model updater component for retraining/adapting the phishing URL classifier.
+"""Model updater for drift-aware adaptation using Member 1's feature schema.
 
-Implements a retraining mechanism compatible with scikit-learn and XGBoost estimators.
-Does NOT assume XGBoost supports incremental partial_fit; instead retrains on combined
-verified new and replay samples. Preserves baseline models, validates training inputs,
-tracks model versions, and records sample counts.
+Supports updating an existing XGBClassifier (via booster continuation when
+already fitted), sklearn Pipeline, or standard scikit-learn classifier without
+mutating or corrupting the previous working model on failure.
 """
 
 from copy import deepcopy
 import os
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
 import joblib
 import numpy as np
+import pandas as pd
+
+from .feature_adapter import resolve_feature_columns, samples_to_dataframe
+from .verification import is_accepted_pseudo_label, is_sample_verified, validate_label
 
 
-class PlaceholderFeatureExtractor:
-    """PLACEHOLDER FEATURE EXTRACTOR INTERFACE.
+class InsufficientTrainingDataError(ValueError):
+    """Raised when training data is valid but lacks enough samples or both classes."""
 
-    NOTICE: This is a prototype placeholder interface for demonstration and testing.
-    It is NOT a production URL feature extractor. In the integrated team system,
-    this interface will be replaced by Member 1's comprehensive URL feature extraction module.
-    """
 
-    def extract(self, sample: Dict[str, Any]) -> List[float]:
-        """Extract or pass-through numeric features for a URL sample.
+def _is_fitted(estimator: Any) -> bool:
+    return hasattr(estimator, "classes_") or (
+        hasattr(estimator, "steps")
+        and bool(estimator.steps)
+        and hasattr(estimator.steps[-1][1], "classes_")
+    )
 
-        If the sample already contains a 'features' key with a numeric list/array,
-        those features are returned directly. Otherwise, a basic set of 5 synthetic
-        lexical indicators is computed:
-        [url_length, dot_count, hyphen_count, slash_count, has_https_flag]
-        """
-        if "features" in sample and sample["features"] is not None:
-            return [float(x) for x in sample["features"]]
 
-        url = sample.get("url", "")
-        return [
-            float(len(url)),
-            float(url.count(".")),
-            float(url.count("-")),
-            float(url.count("/")),
-            1.0 if url.startswith("https") else 0.0,
-        ]
+def _is_xgb_classifier(estimator: Any) -> bool:
+    return (
+        estimator is not None
+        and estimator.__class__.__name__ == "XGBClassifier"
+        and hasattr(estimator, "get_booster")
+    )
 
 
 class ModelUpdater:
-    """Manages retraining, versioning, and validation for adaptive phishing URL detection."""
+    """Validates training inputs, updates models safely, and tracks versions."""
 
     def __init__(
         self,
         base_estimator: Optional[Any] = None,
-        model_storage_dir: str = "models",
+        model_storage_dir: Optional[str] = None,
         baseline_version: str = "v0",
-        feature_extractor: Optional[PlaceholderFeatureExtractor] = None,
+        extra_trees: int = 50,
+        retrain_from_scratch: bool = False,
+        pseudo_label_weight: float = 0.75,
     ):
-        """Initialize ModelUpdater.
+        self.model_storage_dir = Path(model_storage_dir) if model_storage_dir else None
+        if self.model_storage_dir is not None:
+            self.model_storage_dir.mkdir(parents=True, exist_ok=True)
 
-        Args:
-            base_estimator: Scikit-learn or XGBoost classifier instance. If None,
-                            defaults to LogisticRegression (or XGBClassifier).
-            model_storage_dir: Directory where versions of trained models are stored.
-            baseline_version: Identifier for the initial baseline model.
-            feature_extractor: Feature extractor interface (defaults to placeholder).
-        """
-        self.model_storage_dir = Path(model_storage_dir)
-        self.model_storage_dir.mkdir(parents=True, exist_ok=True)
         self.current_version = baseline_version
-        self.version_counter = 0 if baseline_version == "v0" else 1
+        self.version_counter = self._parse_version_counter(baseline_version)
+        self.extra_trees = int(extra_trees)
+        self.retrain_from_scratch = bool(retrain_from_scratch)
+        self.pseudo_label_weight = float(pseudo_label_weight)
         self.sample_counts: Dict[str, int] = {}
-        self.feature_extractor = feature_extractor or PlaceholderFeatureExtractor()
 
-        # Instantiate default classifier if none provided
-        if base_estimator is None:
-            try:
-                from xgboost import XGBClassifier
-                self.model = XGBClassifier(
-                    n_estimators=20, max_depth=3, eval_metric="logloss", random_state=42
-                )
-            except ImportError:
-                from sklearn.linear_model import LogisticRegression
-                self.model = LogisticRegression(random_state=42)
-        else:
+        if base_estimator is not None:
             self.model = base_estimator
+        else:
+            self.model = self._build_default_estimator()
 
-        # Preserve the pristine baseline model separately so it is NEVER overwritten
         self.baseline_model = deepcopy(self.model)
-        self._save_model_version(self.current_version, self.model)
+        if self.model_storage_dir is not None:
+            self._save_model_version(self.current_version, self.model)
+
+    @staticmethod
+    def _parse_version_counter(version: str) -> int:
+        if isinstance(version, str) and version.startswith("v") and version[1:].isdigit():
+            return int(version[1:])
+        return 0
+
+    @staticmethod
+    def _build_default_estimator() -> Any:
+        try:
+            from xgboost import XGBClassifier
+
+            return XGBClassifier(
+                n_estimators=50,
+                max_depth=4,
+                learning_rate=0.1,
+                eval_metric="logloss",
+                random_state=42,
+            )
+        except ImportError:
+            from sklearn.linear_model import LogisticRegression
+
+            return LogisticRegression(random_state=42, max_iter=500)
+
+    def _next_version_name(self, current_version: Optional[str] = None) -> str:
+        if current_version and isinstance(current_version, str):
+            if current_version.startswith("v") and current_version[1:].isdigit():
+                next_num = max(self.version_counter + 1, int(current_version[1:]) + 1)
+            else:
+                next_num = self.version_counter + 1
+        else:
+            next_num = self.version_counter + 1
+
+        # Never overwrite an existing artifact: a later pipeline rollback must
+        # be able to remove only the artifact created by this transaction.
+        while (
+            self.model_storage_dir is not None
+            and (self.model_storage_dir / f"model_v{next_num}.joblib").exists()
+        ):
+            next_num += 1
+        return f"v{next_num}"
+
+    def _stage_model_version(self, version_name: str, model_obj: Any) -> Tuple[str, str]:
+        """Serialize a candidate model to a temporary file without committing it."""
+        if self.model_storage_dir is None:
+            return "", ""
+        filename = self.model_storage_dir / f"model_{version_name}.joblib"
+        temp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=str(self.model_storage_dir),
+                prefix=f".{filename.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temp_name = handle.name
+            joblib.dump(model_obj, temp_name)
+            return temp_name, str(filename)
+        except Exception:
+            if temp_name and os.path.exists(temp_name):
+                os.unlink(temp_name)
+            raise
+
+    def _save_model_version(self, version_name: str, model_obj: Any) -> str:
+        temp_name, target_path = self._stage_model_version(version_name, model_obj)
+        if not target_path:
+            return ""
+        try:
+            os.replace(temp_name, target_path)
+            temp_name = ""
+        finally:
+            if temp_name and os.path.exists(temp_name):
+                os.unlink(temp_name)
+        return target_path
 
     def validate_training_data(
-        self, samples: List[Dict[str, Any]]
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Strictly validate training samples before model adaptation.
+        self,
+        new_samples: List[Dict[str, Any]],
+        replay_samples: Optional[List[Dict[str, Any]]] = None,
+        feature_columns: Optional[Sequence[str]] = None,
+        allow_pseudo_labels: bool = True,
+    ) -> Tuple[pd.DataFrame, np.ndarray, np.ndarray, Dict[str, int]]:
+        """Validate incoming and replay samples and build aligned (X_df, y, weights)."""
+        replay_list = list(replay_samples or [])
+        combined = list(new_samples) + replay_list
+        if not combined:
+            raise InsufficientTrainingDataError("Training data cannot be empty.")
 
-        Checks:
-        1. Samples list is non-empty.
-        2. Every single sample must be explicitly verified (sample['verified'] is True).
-        3. Every sample must have a valid non-null label.
-        4. Validates that feature vectors can be extracted.
-        5. At least two distinct class labels must be present in the dataset.
+        cols = (
+            list(feature_columns)
+            if feature_columns is not None
+            else resolve_feature_columns(self.model)
+        )
 
-        Args:
-            samples: List of candidate training samples.
+        labels: List[int] = []
+        weights: List[float] = []
+        verified_count = 0
+        pseudo_count = 0
 
-        Returns:
-            Tuple[np.ndarray, np.ndarray]: (X_features, y_labels)
-
-        Raises:
-            ValueError: If validation fails for any reason.
-        """
-        if not samples:
-            raise ValueError("Training data cannot be empty.")
-
-        features_list: List[List[float]] = []
-        labels_list: List[int] = []
-
-        for idx, item in enumerate(samples):
+        for idx, item in enumerate(combined):
             if not isinstance(item, dict):
                 raise ValueError(f"Sample at index {idx} must be a dictionary.")
 
-            # Strict verification check: Never train on unverified data
-            if not item.get("verified", False):
+            verified = is_sample_verified(item)
+            accepted_pseudo = allow_pseudo_labels and is_accepted_pseudo_label(item)
+            if not verified and not accepted_pseudo:
                 raise ValueError(
-                    f"Refusing to train: Sample at index {idx} ({item.get('url')}) is UNVERIFIED."
+                    f"Refusing unverified/uncertain sample at index {idx} ({item.get('url')})."
                 )
 
-            if "label" not in item or item["label"] is None:
-                raise ValueError(f"Sample at index {idx} ({item.get('url')}) lacks a valid label.")
+            label_val = validate_label(item.get("label"))
+            labels.append(label_val)
 
-            try:
-                label_val = int(item["label"])
-            except (ValueError, TypeError) as err:
-                raise ValueError(f"Invalid label '{item['label']}' at index {idx}.") from err
+            if verified:
+                verified_count += 1
+                weights.append(1.0)
+            else:
+                pseudo_count += 1
+                conf = float(item.get("confidence") or 1.0)
+                weights.append(max(0.1, min(1.0, self.pseudo_label_weight * conf)))
 
-            feat = self.feature_extractor.extract(item)
-            if not feat:
-                raise ValueError(f"Feature vector for sample {item.get('url')} is empty.")
-
-            features_list.append(feat)
-            labels_list.append(label_val)
-
-        y_arr = np.array(labels_list, dtype=np.int32)
-        distinct_classes = np.unique(y_arr)
-        if len(distinct_classes) < 2:
-            raise ValueError(
-                f"Retraining requires at least 2 distinct classes, but found only {distinct_classes}."
+        y_arr = np.asarray(labels, dtype=np.int32)
+        distinct = np.unique(y_arr)
+        if len(distinct) < 2:
+            raise InsufficientTrainingDataError(
+                f"Model update requires both classes [0, 1], found only {distinct.tolist()}."
             )
 
-        X_arr = np.array(features_list, dtype=np.float32)
-        return X_arr, y_arr
+        X_df = samples_to_dataframe(combined, cols)
+        w_arr = np.asarray(weights, dtype=float)
+        counts = {
+            "new_samples_used": len(new_samples),
+            "replay_samples_used": len(replay_list),
+            "verified_used": verified_count,
+            "pseudo_used": pseudo_count,
+        }
+        return X_df, y_arr, w_arr, counts
 
-    def _save_model_version(self, version_name: str, model_obj: Any) -> str:
-        """Save a specific model version artifact without overwriting prior versions."""
-        filename = self.model_storage_dir / f"model_{version_name}.joblib"
-        joblib.dump(model_obj, filename)
-        return str(filename)
+    def _fit_candidate(
+        self,
+        prev_model: Any,
+        X_df: pd.DataFrame,
+        y: np.ndarray,
+        sample_weight: np.ndarray,
+    ) -> Any:
+        """Fit a cloned candidate model without mutating prev_model."""
+        if _is_xgb_classifier(prev_model) and _is_fitted(prev_model) and not self.retrain_from_scratch:
+            params = prev_model.get_params()
+            params["n_estimators"] = self.extra_trees
+            candidate = prev_model.__class__(**params)
+            candidate.fit(
+                X_df,
+                y,
+                sample_weight=sample_weight,
+                xgb_model=prev_model.get_booster(),
+            )
+            return candidate
 
-    def update(self, samples: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Update model by retraining on verified samples (new incoming + replay).
+        candidate = deepcopy(prev_model)
+        if hasattr(candidate, "steps") and candidate.steps:
+            last_name, last_est = candidate.steps[-1]
+            if _is_xgb_classifier(last_est) and _is_fitted(last_est) and not self.retrain_from_scratch:
+                # Transform features through earlier pipeline steps and continue XGBoost booster
+                X_trans = X_df
+                for _, transformer in candidate.steps[:-1]:
+                    X_trans = transformer.transform(X_trans)
+                params = last_est.get_params()
+                params["n_estimators"] = self.extra_trees
+                new_xgb = last_est.__class__(**params)
+                new_xgb.fit(
+                    X_trans,
+                    y,
+                    sample_weight=sample_weight,
+                    xgb_model=last_est.get_booster(),
+                )
+                candidate.steps[-1] = (last_name, new_xgb)
+                return candidate
 
-        Args:
-            samples: Combined pool of verified samples.
+        try:
+            candidate.fit(X_df, y, sample_weight=sample_weight)
+        except TypeError:
+            candidate.fit(X_df, y)
+        return candidate
 
-        Returns:
-            Dict[str, Any]: Update summary including new version, sample count, and path.
+    @staticmethod
+    def _verify_fitted_model(model_obj: Any, X_probe: pd.DataFrame) -> None:
+        if not hasattr(model_obj, "predict_proba"):
+            raise ValueError("Updated model does not expose predict_proba().")
+        probs = np.asarray(model_obj.predict_proba(X_probe))
+        if probs.ndim != 2 or probs.shape[0] != len(X_probe) or probs.shape[1] < 2:
+            raise ValueError(f"Updated model returned unexpected predict_proba shape {probs.shape}.")
+        if not np.all(np.isfinite(probs)):
+            raise ValueError("Updated model produced non-finite probabilities.")
 
-        Raises:
-            ValueError: If validation fails (e.g. unverified samples, single class, empty).
-        """
-        # Validate data
-        X, y = self.validate_training_data(samples)
+    def prepare_update(
+        self,
+        new_samples: List[Dict[str, Any]],
+        replay_samples: Optional[List[Dict[str, Any]]] = None,
+        current_model: Optional[Any] = None,
+        feature_columns: Optional[Sequence[str]] = None,
+        allow_pseudo_labels: bool = True,
+        trainer: Optional[Callable[..., Any]] = None,
+        current_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build, validate, and stage a candidate model without modifying active state."""
+        prev_model = current_model if current_model is not None else self.model
+        prev_version = current_version or self.current_version
 
-        # Clone base estimator architecture for clean retraining
-        new_model = deepcopy(self.baseline_model)
-        new_model.fit(X, y)
+        try:
+            X_df, y, sample_weight, counts = self.validate_training_data(
+                new_samples=new_samples,
+                replay_samples=replay_samples,
+                feature_columns=feature_columns,
+                allow_pseudo_labels=allow_pseudo_labels,
+            )
+        except InsufficientTrainingDataError as err:
+            return {
+                "success": False,
+                "status": "skipped",
+                "model": prev_model,
+                "previous_version": prev_version,
+                "current_version": prev_version,
+                "new_samples_used": 0,
+                "replay_samples_used": 0,
+                "samples_used": 0,
+                "verified_used": 0,
+                "pseudo_used": 0,
+                "model_path": "",
+                "reason": str(err),
+                "error": None,
+            }
+        except Exception as err:
+            return {
+                "success": False,
+                "status": "failed",
+                "model": prev_model,
+                "previous_version": prev_version,
+                "current_version": prev_version,
+                "new_samples_used": 0,
+                "replay_samples_used": 0,
+                "samples_used": 0,
+                "verified_used": 0,
+                "pseudo_used": 0,
+                "model_path": "",
+                "reason": f"Training-data validation failed ({err}).",
+                "error": str(err),
+            }
 
-        # Advance model version
-        self.version_counter += 1
-        new_version = f"v{self.version_counter}"
+        new_version = self._next_version_name(prev_version)
+        temp_path = ""
+        try:
+            fit_base = prev_model if prev_model is not None else self._build_default_estimator()
 
-        # Persist new model artifact
-        saved_path = self._save_model_version(new_version, new_model)
+            if trainer is not None:
+                combined = list(new_samples) + list(replay_samples or [])
+                candidate = trainer(deepcopy(fit_base), combined)
+            else:
+                candidate = self._fit_candidate(fit_base, X_df, y, sample_weight)
 
-        # Update active model and state
-        self.model = new_model
+            self._verify_fitted_model(candidate, X_df.iloc[:1])
+            temp_path, target_path = self._stage_model_version(new_version, candidate)
+
+            return {
+                "success": True,
+                "status": "staged",
+                "candidate": candidate,
+                "prev_model": prev_model,
+                "previous_version": prev_version,
+                "new_version": new_version,
+                "temp_path": temp_path,
+                "target_path": target_path,
+                "counts": counts,
+                "total_samples": len(X_df),
+                "reason": "Candidate model staged.",
+                "error": None,
+            }
+        except Exception as err:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+            return {
+                "success": False,
+                "status": "failed",
+                "model": prev_model,
+                "previous_version": prev_version,
+                "current_version": prev_version,
+                "new_samples_used": 0,
+                "replay_samples_used": 0,
+                "samples_used": 0,
+                "verified_used": 0,
+                "pseudo_used": 0,
+                "model_path": "",
+                "reason": f"Model update failed safely; previous model preserved ({err}).",
+                "error": str(err),
+            }
+
+    def commit_staged_update(self, staged: Dict[str, Any]) -> Dict[str, Any]:
+        """Atomically move staged model artifact into place and commit updater state."""
+        temp_path = staged.get("temp_path") or ""
+        target_path = staged.get("target_path") or ""
+        if temp_path and target_path:
+            os.replace(temp_path, target_path)
+            staged["temp_path"] = ""
+
+        candidate = staged["candidate"]
+        new_version = staged["new_version"]
+        counts = staged["counts"]
+
+        self.model = candidate
         self.current_version = new_version
-        self.sample_counts[new_version] = len(samples)
+        self.version_counter = self._parse_version_counter(new_version)
+        self.sample_counts[new_version] = int(staged["total_samples"])
 
         return {
-            "updated": True,
-            "previous_version": f"v{self.version_counter - 1}",
-            "current_version": self.current_version,
-            "sample_count": len(samples),
-            "model_path": saved_path,
+            "success": True,
+            "status": "performed",
+            "model": candidate,
+            "previous_version": staged["previous_version"],
+            "current_version": new_version,
+            "new_samples_used": counts["new_samples_used"],
+            "replay_samples_used": counts["replay_samples_used"],
+            "samples_used": counts["new_samples_used"] + counts["replay_samples_used"],
+            "verified_used": counts["verified_used"],
+            "pseudo_used": counts["pseudo_used"],
+            "model_path": target_path,
+            "reason": "Model updated successfully.",
+            "error": None,
         }
 
+    @staticmethod
+    def abort_staged_update(staged: Optional[Dict[str, Any]]) -> None:
+        """Remove any temporary model artifact left by an aborted staged update."""
+        if not isinstance(staged, dict):
+            return
+        temp_path = staged.get("temp_path")
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+        staged["temp_path"] = ""
+
+    def update(
+        self,
+        new_samples: List[Dict[str, Any]],
+        replay_samples: Optional[List[Dict[str, Any]]] = None,
+        current_model: Optional[Any] = None,
+        feature_columns: Optional[Sequence[str]] = None,
+        allow_pseudo_labels: bool = True,
+        trainer: Optional[Callable[..., Any]] = None,
+        current_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Prepare and commit a model update without mutating the prior model on failure."""
+        staged = self.prepare_update(
+            new_samples=new_samples,
+            replay_samples=replay_samples,
+            current_model=current_model,
+            feature_columns=feature_columns,
+            allow_pseudo_labels=allow_pseudo_labels,
+            trainer=trainer,
+            current_version=current_version,
+        )
+        if not staged["success"]:
+            return staged
+
+        prev_model = staged["prev_model"]
+        prev_version = staged["previous_version"]
+        try:
+            return self.commit_staged_update(staged)
+        except Exception as err:
+            self.abort_staged_update(staged)
+            return {
+                "success": False,
+                "status": "failed",
+                "model": prev_model,
+                "previous_version": prev_version,
+                "current_version": prev_version,
+                "new_samples_used": 0,
+                "replay_samples_used": 0,
+                "samples_used": 0,
+                "verified_used": 0,
+                "pseudo_used": 0,
+                "model_path": "",
+                "reason": f"Model update failed safely; previous model preserved ({err}).",
+                "error": str(err),
+            }
+
     def predict_proba(self, samples: List[Dict[str, Any]]) -> np.ndarray:
-        """Generate prediction probabilities using the current model."""
-        features = [self.feature_extractor.extract(s) for s in samples]
-        X = np.array(features, dtype=np.float32)
-        return self.model.predict_proba(X)
+        """Generate class probabilities using Member 1's shared feature ordering."""
+        cols = resolve_feature_columns(self.model)
+        X_df = samples_to_dataframe(samples, cols)
+        return self.model.predict_proba(X_df)
