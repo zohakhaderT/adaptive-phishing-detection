@@ -29,3 +29,7 @@ evaluation/logs/*
 # OS files
 .DS_Store
 Thumbs.db
+
+evaluation/m3_runtime/
+models/active.json
+models/adapted/

@@ -28,6 +28,7 @@ import pandas as pd
 from evaluation import metrics as mt
 from evaluation.result_logger import ResultLogger
 from integration import adapters as ad
+from integration.publish import publish_model, reset_active
 
 LABEL_NAMES = {"label", "class", "target", "phishing", "status", "y"}
 LOG_FILES = ["predictions.csv", "drift_events.csv", "adaptation_events.csv",
@@ -45,7 +46,7 @@ class Config:
     n_windows: int = 12
     drift_start: int = 5             # first window with injected drift
     drift_kind: str = "sudden"       # sudden | gradual
-    stream: str = "own"              # own | m2 (Member 2 generate_stream)
+    stream: str = "m2"              # own | m2 (Member 2 generate_stream)
     severity: float = 0.8            # features are scaled by (1 + severity) after the onset
     shift_features: tuple = ("url_length", "hostname_length", "path_length", "num_digits",
                              "num_hyphens", "num_subdomains")
@@ -54,12 +55,12 @@ class Config:
     retrain_lookback: int = 3
     label_budget: float = 0.05       # fraction of a drifted window whose labels get verified
     min_labels: int = 20
-    detector: str = "auto"           # auto | m2 | stand-in | pkg.module:function
+    detector: str = "m2"           # auto | m2 | stand-in | pkg.module:function
     adaptation: str = "auto"         # auto | stand-in | pkg.module:function (Member 3)
     out_dir: str = "evaluation/results"
     log_predictions: str = "sample"  # all | sample | none
     publish: str = "adaptive"        # strategy whose logs the backend/dashboard read
-
+    models_dir: str | None = None
     split_indices: str = "evaluation/split_indices.csv"   # M1's split file (row_index, baseline_split, grouped_split)
     split_variant: str = "grouped"   # grouped | baseline
     allow_leaky_stream: bool = False # NOT for the presentation: stream may include training rows
@@ -141,7 +142,7 @@ def build_stream_m2(X, y, cfg):
     if len(X) < need:
         raise ValueError(f"Need {need} rows for {cfg.n_windows} windows, have {len(X)}.")
     idx = np.random.default_rng(cfg.seed).permutation(len(X))[:need]
-    X, y = X.iloc[idx].reset_index(drop=True), y.iloc[idx].reset_index(drop=True)
+    X, y = X.iloc[idx].copy(), y.iloc[idx].copy()
     shift_cols = [c for c in cfg.shift_features if c in X.columns] or list(X.columns[:3])
     data = X.copy()
     data["__label__"] = y.to_numpy()
@@ -154,9 +155,11 @@ def build_stream_m2(X, y, cfg):
     windows = []
     for w in gen:
         d = w["data"]
-        windows.append({"id": int(w["window_id"]),
-                        "X": d.drop(columns="__label__").astype(float).reset_index(drop=True),
-                        "y": d["__label__"].astype(int).reset_index(drop=True)})
+        windows.append({
+            "id": int(w["window_id"]),
+            "X": d.drop(columns="__label__").astype(float),
+            "y": d["__label__"].astype(int)
+        })
     return windows[:cfg.n_windows], shift_cols
 
 
@@ -173,7 +176,7 @@ def build_stream_own(X, y, cfg):
     if len(X) < need:
         raise ValueError(f"Need {need} rows for {cfg.n_windows} windows, have {len(X)}.")
     idx = np.random.default_rng(cfg.seed).permutation(len(X))[:need]
-    X, y = X.iloc[idx].reset_index(drop=True), y.iloc[idx].reset_index(drop=True)
+    X, y = X.iloc[idx], y.iloc[idx]
     shift_cols = [c for c in cfg.shift_features if c in X.columns] or list(X.columns[:3])
     windows = []
     for w in range(cfg.n_windows):
@@ -185,6 +188,13 @@ def build_stream_own(X, y, cfg):
         windows.append({"id": wid, "X": Xw, "y": yw})
     return windows, shift_cols
 
+def replay_seed_rows(X, y, cfg, n=500):
+    """Labelled rows that are NOT part of the stream, used to seed replay."""
+    used = cfg.window_size * cfg.n_windows
+    pick = np.random.default_rng(cfg.seed).permutation(len(X))[used:used + n]
+    if len(pick) == 0:
+        raise ValueError("No rows left outside the stream to seed replay.")
+    return X.iloc[pick], y.iloc[pick]
 
 # ------------------------------------------------------------ label policy
 def reveal_labels(y, p_phish, cfg):
@@ -254,8 +264,10 @@ def run_strategy(name, windows, base_model, cfg, detector, adapt, retrain, out_d
                     updates += 1
                     labels_used += out["samples_used"]
                     update_seconds += out["adaptation_seconds"]
-                log.adaptation(wid, out["updated"], out["samples_used"], version,
-                               out["adaptation_seconds"])
+                    if cfg.models_dir:
+                        publish_model(model, version, cfg.models_dir)
+                    log.adaptation(wid, out["updated"], out["samples_used"], version,
+                               out["adaptation_seconds"], out["status"], out["reason"])
         elif name == "periodic":
             hist.append((X, y))
             if wid % cfg.retrain_every == 0 and wid < len(windows):
@@ -323,6 +335,8 @@ def run_all(cfg, X, y, base_model, strategies):
     windows, shift_cols = build_stream(X, y, cfg)
     detector, adapt = ad.load_detector(cfg.detector), ad.load_adaptation(cfg.adaptation)
     retrain = make_retrainer(base_model)
+    if cfg.models_dir:
+        reset_active(cfg.models_dir)
     print(f"Stream: {cfg.n_windows} windows x {cfg.window_size}, drift from window "
           f"{cfg.drift_start} ({cfg.drift_kind}, severity {cfg.severity}) on {shift_cols}")
     print(f"Detector:   {detector.name}\nAdaptation: {adapt.name}")
@@ -331,7 +345,8 @@ def run_all(cfg, X, y, base_model, strategies):
     for s in strategies:
         print(f"Running {s} ...")
         if s == "adaptive" and hasattr(adapt, "seed"):
-            adapt.seed(windows[0]["X"], windows[0]["y"])  # labelled pre-drift data for replay
+            seed_X, seed_y = replay_seed_rows(X, y, cfg)
+            adapt.seed(seed_X, seed_y) # labelled pre-drift data for replay
         summaries.append(run_strategy(s, windows, base_model, cfg, detector, adapt, retrain,
                                       Path(cfg.out_dir) / s))
     table = write_comparison(summaries, cfg.out_dir)
@@ -348,7 +363,7 @@ def parse_args(argv=None):
     ap.add_argument("--strategy", default="all", choices=["static", "periodic", "adaptive", "all"])
     d = Config()
     for f in ("data", "model", "feature_columns", "label_col", "detector", "adaptation", "out_dir",
-              "log_predictions", "publish", "drift_kind", "stream", "split_indices", "split_variant"):
+              "log_predictions", "publish", "drift_kind", "stream", "split_indices", "split_variant", "models_dir"):
         ap.add_argument("--" + f.replace("_", "-"), default=getattr(d, f))
     for f in ("phishing_label", "window_size", "n_windows", "drift_start", "seed",
               "retrain_every", "retrain_lookback", "min_labels"):
@@ -365,6 +380,8 @@ def main(argv=None):
     cfg = Config(**{k: v for k, v in vars(args).items() if k in Config.__dataclass_fields__})
     cfg = resolve_config(cfg)
     strategies = ["static", "periodic", "adaptive"] if args.strategy == "all" else [args.strategy]
+    if args.demo and cfg.models_dir:
+        raise SystemExit("--models-dir cannot be used with --demo.")
     if args.demo:
         import xgboost as xgb
         from experiments.demo_data import FEATURES, make_demo

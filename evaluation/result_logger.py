@@ -40,7 +40,7 @@ class ResultLogger:
         self.drift_rows.append([window_id, str(bool(drift)).lower(), round(float(score), 4),
                                 _now(), round(float(f1), 4), "|".join(shifted)])
 
-    def adaptation(self, window_id, updated, samples_used, version, seconds):
+    def adaptation(self, window_id, updated, samples_used, version, seconds, status="", reason=""):
         self.adapt_rows.append([window_id, str(bool(updated)).lower(), samples_used,
                                 version, round(float(seconds), 4)])
 

@@ -127,6 +127,8 @@ def normalise_adaptation(res, current_model):
         "model_version": res.get("model_version"),
         "samples_used": int(res.get("samples_used", 0)),
         "adaptation_seconds": float(res.get("adaptation_seconds", 0.0)),
+        "status": res.get("status", ""),
+        "reason": res.get("reason", ""),
     }
 
 

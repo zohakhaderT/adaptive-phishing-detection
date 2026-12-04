@@ -79,4 +79,6 @@ class M3Updater:
                 "model": self.pipe.model_updater.model if updated else pipeline,
                 "model_version": report.get("model_version"),
                 "samples_used": int(report.get("verified_count", 0)),
-                "adaptation_seconds": time.perf_counter() - t0}
+                "adaptation_seconds": time.perf_counter() - t0,
+                "status": report["status"],
+                "reason": report["reason"],}
