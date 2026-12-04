@@ -744,11 +744,16 @@ replay:
         encoding="utf-8",
     )
     cfg = load_config_from_yaml(str(config_file))
+
+    from adaptation.config import REPO_ROOT
+
     assert cfg.random_seed == 7
     assert cfg.confidence_threshold == 0.91
     assert cfg.min_samples_for_update == 4
     assert cfg.replay_buffer_capacity == 23
-    assert cfg.replay_buffer_path == "state/replay.json"
+    assert cfg.replay_buffer_path == str(
+        (REPO_ROOT / "state" / "replay.json").resolve()
+    )
 
 
 
