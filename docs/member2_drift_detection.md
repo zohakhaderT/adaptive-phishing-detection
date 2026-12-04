@@ -277,6 +277,13 @@ The evaluation pipeline produces three visual figures saved in `evaluation/resul
 ### 8.4 Minimal Member 5 Integration Example
 
 ```python
+import numpy as np
+import pandas as pd
+from adaptation import AdaptationConfig, AdaptationPipeline
+
+adaptation_pipeline = AdaptationPipeline(
+    config=AdaptationConfig(label_mode="analyst_verified")
+)
 from drift.config import load_drift_config
 from drift.drift_detector import detect_drift
 from drift.stream_generator import generate_stream, window_to_adaptation_payload
@@ -294,11 +301,19 @@ for window in generate_stream(stream_df, drift_type="sudden", config=cfg):
         label_convention="raw_phiusiil",  # or "project" if already converted
     )
     if drift_event["drift_detected"]:
-        adaptation_pipeline.run_adaptation(
+        truth = window_data["labels"]
+        prob = model_pipeline.predict_proba(window_data["features"])[:, 1]
+        pick = np.argsort(np.abs(prob - 0.5))[:25]   # 25 least certain rows
+        verified = pd.Series(np.nan, index=truth.index)
+        verified.iloc[pick] = truth.iloc[pick]
+        window_data["labels"] = verified             # all other rows unlabelled
+        result = adaptation_pipeline.run_adaptation(
             drift_event,
             window_data,
             pipeline=model_pipeline,
             predict_proba=predict_proba_fn,
         )
+         print(result["status"], result["reason"])
 ```
 # label_convention is required; a wrong value silently inverts all labels.
+
