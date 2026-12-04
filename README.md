@@ -114,3 +114,22 @@ vectors, then reserves 20% of the original grouped training partition for
 validation. The original grouped test partition remains separate. Validation
 rows must never be included in adaptation training or replay. Validation
 artifacts are generated locally and are not committed to the repository.
+
+## Phase 1 — N2 Acceptance Safeguards
+
+Pseudo-label batches are checked for class balance before model training or replay.
+The configurable `pseudo_label_max_class_imbalance_ratio` setting defaults to
+`4.0` and can be changed under `adaptation` in `config.yaml`. A batch must contain
+both predicted classes and remain within the configured majority/minority ratio;
+otherwise it is rejected before training.
+
+Candidate validation reports balanced accuracy, macro F1, and per-class
+precision, recall, F1, and support for incumbent and candidate on the same fixed
+validation set. The existing strict macro-F1 and per-class recall criteria remain
+the acceptance requirements.
+
+`evaluation.metrics.evaluate_pseudo_label_quality` and
+`python -m evaluation.pseudo_label_audit --input path/to/audit.csv` provide an
+offline-only audit. The CSV must contain `pseudo_label` and `oracle_label`
+columns. Oracle labels must never be passed to pseudo-mode adaptation, model
+training, or replay.

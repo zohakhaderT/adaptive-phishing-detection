@@ -113,6 +113,8 @@ class AdaptationPipeline:
         label_mode: Optional[str] = None,
         evaluation_accuracy: Optional[float] = None,
         validation_result: Optional[Dict[str, Any]] = None,
+        pseudo_label_metrics: Optional[Dict[str, Any]] = None,
+        rejected_pseudo_labels: int = 0,
         reason: str = "",
         error: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -138,6 +140,8 @@ class AdaptationPipeline:
             "accepted_pseudo_labels": accepted_pseudo_labels,
             "accepted_verified_labels": accepted_verified_labels,
             "rejected_uncertain_samples": rejected_uncertain_samples,
+            "rejected_pseudo_labels": rejected_pseudo_labels,
+            "pseudo_label_metrics": pseudo_label_metrics,
             "unlabeled_ignored": unlabeled_ignored,
             "selected_samples": selected_samples,
             "replay_sample_count": len(self.replay_buffer),
@@ -435,6 +439,8 @@ class AdaptationPipeline:
             accepted_pseudo: List[Dict[str, Any]] = []
             rejected_uncertain: List[Dict[str, Any]] = []
             unlabeled_ignored = 0
+            pseudo_label_metrics: Optional[Dict[str, Any]] = None
+            rejected_pseudo_count = 0
 
             if self.config.label_mode == "analyst_verified":
                 unlabeled_ignored = len(unlabeled_raw)
@@ -503,6 +509,7 @@ class AdaptationPipeline:
                         -self.config.max_review_queue_size:
                     ]
 
+
                 accepted_new = accepted_pseudo
                 accepted_verified_count = 0
                 accepted_pseudo_count = len(accepted_pseudo)
@@ -527,6 +534,8 @@ class AdaptationPipeline:
                     accepted_pseudo_labels=accepted_pseudo_count,
                     accepted_verified_labels=accepted_verified_count,
                     rejected_uncertain_samples=len(rejected_uncertain),
+                    rejected_pseudo_labels=rejected_pseudo_count,
+                    pseudo_label_metrics=pseudo_label_metrics,
                     unlabeled_ignored=unlabeled_ignored,
                     selected_samples=selected_count,
                     reason=(
@@ -546,6 +555,106 @@ class AdaptationPipeline:
                 feature_columns=feature_columns,
             )
 
+            # Apply class-balance guard to incoming pseudo-labels + replay samples.
+            if self.config.label_mode == "pseudo":
+                incoming_counts = {
+                    0: sum(int(item["label"]) == 0 for item in accepted_pseudo),
+                    1: sum(int(item["label"]) == 1 for item in accepted_pseudo),
+                }
+
+                replay_counts = {
+                    0: sum(int(item["label"]) == 0 for item in replay_samples),
+                    1: sum(int(item["label"]) == 1 for item in replay_samples),
+                }
+
+                combined_counts = {
+                    cls: incoming_counts[cls] + replay_counts[cls]
+                    for cls in (0, 1)
+                }
+
+                minority = min(combined_counts.values())
+                majority = max(combined_counts.values())
+
+                imbalance_ratio = (
+                    float(majority) / float(minority)
+                    if minority > 0 else None
+                )
+
+                guard_passed = (
+                    bool(accepted_pseudo)
+                    and minority > 0
+                    and imbalance_ratio <= self.config.pseudo_label_max_class_imbalance_ratio
+                )
+
+                pseudo_label_metrics = {
+                    "confidence_accepted_count": len(accepted_pseudo),
+                    "confidence_rejected_count": len(rejected_uncertain),
+                    "accepted_for_training_count": len(accepted_pseudo) if guard_passed else 0,
+                    "rejected_count": (
+                        len(rejected_uncertain)
+                        + (len(accepted_pseudo) if not guard_passed else 0)
+                    ),
+                    "incoming_class_counts": {
+                        str(k): int(v) for k, v in incoming_counts.items()
+                    },
+                    "replay_class_counts": {
+                        str(k): int(v) for k, v in replay_counts.items()
+                    },
+                    "class_counts": {
+                        str(k): int(v) for k, v in combined_counts.items()
+                    },
+                    "imbalance_ratio": imbalance_ratio,
+                    "max_imbalance_ratio": float(
+                        self.config.pseudo_label_max_class_imbalance_ratio
+                    ),
+                    "balance_guard_passed": guard_passed,
+                }
+
+                if not guard_passed:
+                    rejected_pseudo_count = len(accepted_pseudo)
+
+                    for item in accepted_pseudo:
+                        review_item = dict(item)
+                        review_item.update({
+                            "label": None,
+                            "pseudo_label": None,
+                            "verified": False,
+                            "is_pseudo_label": False,
+                            "label_source": "balance_guard_rejected",
+                            "sample_type": "rejected_class_imbalance",
+                        })
+                        self.unverified_review_queue.append(review_item)
+
+                    self.unverified_review_queue = self.unverified_review_queue[
+                        -self.config.max_review_queue_size:
+                    ]
+
+                    return self._build_result(
+                        status="skipped",
+                        model=active_model,
+                        model_version=current_version,
+                        previous_version=current_version,
+                        samples_used=0,
+                        new_samples_used=0,
+                        replay_samples_used=0,
+                        start_time=start_time,
+                        window_id=window_id,
+                        drift_detected=True,
+                        label_mode="pseudo",
+                        accepted_pseudo_labels=accepted_pseudo_count,
+                        accepted_verified_labels=0,
+                        rejected_uncertain_samples=len(rejected_uncertain),
+                        rejected_pseudo_labels=rejected_pseudo_count,
+                        selected_samples=selected_count,
+                        pseudo_label_metrics=pseudo_label_metrics,
+                        reason=(
+                            "Combined incoming and replay samples rejected by class-balance "
+                            f"guard: class counts={combined_counts}, "
+                            f"ratio={imbalance_ratio}, "
+                            f"maximum={self.config.pseudo_label_max_class_imbalance_ratio}."
+                        ),
+                    )
+
             total_candidates = len(accepted_new) + len(replay_samples)
             if total_candidates < self.config.min_samples_for_update:
                 return self._build_result(
@@ -564,6 +673,8 @@ class AdaptationPipeline:
                     accepted_pseudo_labels=accepted_pseudo_count,
                     accepted_verified_labels=accepted_verified_count,
                     rejected_uncertain_samples=len(rejected_uncertain),
+                    rejected_pseudo_labels=rejected_pseudo_count,
+                    pseudo_label_metrics=pseudo_label_metrics,
                     unlabeled_ignored=unlabeled_ignored,
                     selected_samples=selected_count,
                     reason=(
@@ -607,6 +718,8 @@ class AdaptationPipeline:
                     accepted_pseudo_labels=accepted_pseudo_count,
                     accepted_verified_labels=accepted_verified_count,
                     rejected_uncertain_samples=len(rejected_uncertain),
+                    rejected_pseudo_labels=rejected_pseudo_count,
+                    pseudo_label_metrics=pseudo_label_metrics,
                     unlabeled_ignored=unlabeled_ignored,
                     selected_samples=selected_count,
                     reason=staged_model["reason"],
@@ -647,10 +760,13 @@ class AdaptationPipeline:
                         accepted_pseudo_labels=accepted_pseudo_count,
                         accepted_verified_labels=accepted_verified_count,
                         rejected_uncertain_samples=len(rejected_uncertain),
+                        rejected_pseudo_labels=rejected_pseudo_count,
+                        pseudo_label_metrics=pseudo_label_metrics,
                         unlabeled_ignored=unlabeled_ignored,
                         selected_samples=selected_count,
                         reason=validation_result["reason"],
                     )
+
 
             staged_replay: Optional[Tuple[str, Path]] = None
             committed_model_path = ""
@@ -704,6 +820,8 @@ class AdaptationPipeline:
                 accepted_pseudo_labels=accepted_pseudo_count,
                 accepted_verified_labels=accepted_verified_count,
                 rejected_uncertain_samples=len(rejected_uncertain),
+                rejected_pseudo_labels=rejected_pseudo_count,
+                pseudo_label_metrics=pseudo_label_metrics,
                 unlabeled_ignored=unlabeled_ignored,
                 selected_samples=selected_count,
                 reason=commit_res["reason"],

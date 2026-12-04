@@ -9,7 +9,9 @@ from typing import Any, Dict, Sequence
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import accuracy_score, f1_score, recall_score
+from sklearn.metrics import (
+    accuracy_score, balanced_accuracy_score, f1_score, precision_score, recall_score,
+)
 
 
 def load_validation_data(path: str, feature_columns: Sequence[str]) -> pd.DataFrame:
@@ -37,7 +39,7 @@ def load_validation_data(path: str, feature_columns: Sequence[str]) -> pd.DataFr
     return frame
 
 
-def _model_metrics(model: Any, X: pd.DataFrame, y_true: np.ndarray) -> Dict[str, float]:
+def _model_metrics(model: Any, X: pd.DataFrame, y_true: np.ndarray) -> Dict[str, Any]:
     if not hasattr(model, "predict_proba"):
         raise ValueError("Validation model must expose predict_proba().")
     classes = np.asarray(getattr(model, "classes_", []))
@@ -57,11 +59,29 @@ def _model_metrics(model: Any, X: pd.DataFrame, y_true: np.ndarray) -> Dict[str,
         raise ValueError("Model probability rows must sum to 1.")
 
     predictions = classes[np.argmax(probabilities, axis=1)].astype(int)
+    precisions = precision_score(y_true, predictions, labels=[0, 1], average=None, zero_division=0)
     recalls = recall_score(y_true, predictions, labels=[0, 1], average=None, zero_division=0)
+    class_f1 = f1_score(y_true, predictions, labels=[0, 1], average=None, zero_division=0)
+    per_class = {
+        "legitimate": {
+            "precision": float(precisions[0]), "recall": float(recalls[0]),
+            "f1": float(class_f1[0]), "support": int(np.sum(y_true == 0)),
+        },
+        "phishing": {
+            "precision": float(precisions[1]), "recall": float(recalls[1]),
+            "f1": float(class_f1[1]), "support": int(np.sum(y_true == 1)),
+        },
+    }
     return {
         "macro_f1": float(f1_score(y_true, predictions, labels=[0, 1], average="macro", zero_division=0)),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, predictions)),
+        "legitimate_precision": float(precisions[0]),
         "legitimate_recall": float(recalls[0]),
+        "legitimate_f1": float(class_f1[0]),
+        "phishing_precision": float(precisions[1]),
         "phishing_recall": float(recalls[1]),
+        "phishing_f1": float(class_f1[1]),
+        "per_class": per_class,
         "accuracy": float(accuracy_score(y_true, predictions)),
     }
 
@@ -90,10 +110,11 @@ def evaluate_candidate(
     candidate_metrics = _model_metrics(candidate, X, y_true)
     deltas = {
         key: candidate_metrics[key] - incumbent_metrics[key]
-        for key in ("macro_f1", "legitimate_recall", "phishing_recall", "accuracy")
+        for key in ("macro_f1", "balanced_accuracy", "legitimate_recall", "phishing_recall", "accuracy")
     }
     checks = {
         "macro_f1_improved": deltas["macro_f1"] >= float(min_macro_f1_improvement),
+        "balanced_accuracy_not_regressed": deltas["balanced_accuracy"] >= -float(max_recall_drop),
         "legitimate_recall_preserved": deltas["legitimate_recall"] >= -float(max_recall_drop),
         "phishing_recall_preserved": deltas["phishing_recall"] >= -float(max_recall_drop),
     }
