@@ -29,6 +29,7 @@ from .feature_adapter import (
 )
 from .model_updater import ModelUpdater
 from .replay_buffer import ReplayBuffer
+from .validation import evaluate_candidate, load_validation_data
 from .sample_selector import (
     compute_class_probabilities,
     deduplicate_valid_samples,
@@ -71,6 +72,8 @@ class AdaptationPipeline:
             allow_pseudo_labels=self.config.allow_pseudo_labels_in_replay,
         )
         self.trainer = trainer
+        self.validation_data = None
+        # Defer loading until the first call, when the active model's feature schema is known.
         if self.replay_buffer.storage_path:
             # Restore bounded experience across process restarts; malformed persisted
             # state is surfaced instead of silently starting with an empty buffer.
@@ -109,6 +112,7 @@ class AdaptationPipeline:
         selected_samples: int = 0,
         label_mode: Optional[str] = None,
         evaluation_accuracy: Optional[float] = None,
+        validation_result: Optional[Dict[str, Any]] = None,
         reason: str = "",
         error: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -130,6 +134,7 @@ class AdaptationPipeline:
             "drift_detected": drift_detected,
             "label_mode": label_mode or self.config.label_mode,
             "evaluation_accuracy": evaluation_accuracy,
+            "validation_result": validation_result,
             "accepted_pseudo_labels": accepted_pseudo_labels,
             "accepted_verified_labels": accepted_verified_labels,
             "rejected_uncertain_samples": rejected_uncertain_samples,
@@ -376,6 +381,10 @@ class AdaptationPipeline:
 
         try:
             feature_columns = resolve_feature_columns(active_model)
+            if self.config.validation_enabled and self.validation_data is None:
+                self.validation_data = load_validation_data(
+                    self.config.validation_data_path, feature_columns
+                )
             normalized_window = self._validate_window_payload(window_data)
             verified_new, unlabeled_raw = self._prepare_incoming_records(
                 normalized_window, feature_columns
@@ -604,6 +613,45 @@ class AdaptationPipeline:
                     error=staged_model["error"],
                 )
 
+            validation_result = None
+            if self.config.validation_enabled:
+                try:
+                    validation_result = evaluate_candidate(
+                        incumbent=active_model,
+                        candidate=staged_model["candidate"],
+                        validation_frame=self.validation_data,
+                        feature_columns=feature_columns,
+                        min_macro_f1_improvement=self.config.validation_macro_f1_min_improvement,
+                        max_recall_drop=self.config.validation_max_recall_drop,
+                    )
+                except Exception:
+                    self.model_updater.abort_staged_update(staged_model)
+                    raise
+
+                if not validation_result["accepted"]:
+                    self.model_updater.abort_staged_update(staged_model)
+                    return self._build_result(
+                        status="skipped",
+                        model=active_model,
+                        model_version=current_version,
+                        previous_version=current_version,
+                        samples_used=0,
+                        new_samples_used=0,
+                        replay_samples_used=0,
+                        start_time=start_time,
+                        window_id=window_id,
+                        drift_detected=True,
+                        label_mode=effective_label_mode,
+                        evaluation_accuracy=eval_acc,
+                        validation_result=validation_result,
+                        accepted_pseudo_labels=accepted_pseudo_count,
+                        accepted_verified_labels=accepted_verified_count,
+                        rejected_uncertain_samples=len(rejected_uncertain),
+                        unlabeled_ignored=unlabeled_ignored,
+                        selected_samples=selected_count,
+                        reason=validation_result["reason"],
+                    )
+
             staged_replay: Optional[Tuple[str, Path]] = None
             committed_model_path = ""
             try:
@@ -652,6 +700,7 @@ class AdaptationPipeline:
                 drift_detected=True,
                 label_mode=effective_label_mode,
                 evaluation_accuracy=eval_acc,
+                validation_result=validation_result,
                 accepted_pseudo_labels=accepted_pseudo_count,
                 accepted_verified_labels=accepted_verified_count,
                 rejected_uncertain_samples=len(rejected_uncertain),

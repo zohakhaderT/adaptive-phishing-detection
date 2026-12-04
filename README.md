@@ -88,3 +88,29 @@ python -m pytest tests/test_adaptation.py -v
 ## Current Limitations
 - When `labels=None`, adaptation relies on high-confidence pseudo-labels from the current model; if severe drift makes the model confidently wrong or leaves all predictions uncertain, pseudo-labeling cannot recover without verified feedback.
 - Updates require both classes (`0` and `1`) across incoming accepted samples plus replay memory.
+
+
+## Independent Candidate Validation Gate (Phase 3)
+
+The optional validation gate compares each staged candidate with the incumbent
+on one fixed, independent validation set before any model or replay commit.
+It accepts only when macro F1 improves by at least 0.01 and neither legitimate
+recall nor phishing recall drops by more than 0.02. Invalid probability outputs
+or validation data without both classes fail safely. A rejected candidate is
+aborted and the incumbent model/replay state remains active.
+
+The gate is disabled by default until local validation artifacts are prepared.
+Ensure `data/processed/features.csv` is available locally, then run:
+
+`python -m adaptation.prepare_validation`. Configure
+`validation_enabled: true` and `validation_data_path:
+"data/validation/validation.csv"` in `AdaptationConfig`. Load
+`data/validation/baseline_validation_safe.joblib` as the initial M3 model: the
+old M1 grouped model was trained on the entire grouped training partition and
+therefore is not a clean incumbent for the inner validation rows.
+
+The preparation script reproduces M1's grouped split by identical feature
+vectors, then reserves 20% of the original grouped training partition for
+validation. The original grouped test partition remains separate. Validation
+rows must never be included in adaptation training or replay. Validation
+artifacts are generated locally and are not committed to the repository.

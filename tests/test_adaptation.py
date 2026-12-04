@@ -1105,3 +1105,246 @@ def test_commit_phase_replay_save_failure_rolls_back_committed_model(tmp_path, m
     assert len(adapter.replay_buffer) == 0
     assert not (model_dir / "model_v1.joblib").exists()
     assert [p.name for p in tmp_path.glob("*.tmp")] == []
+
+
+# Phase 3: independent candidate validation gate.
+def test_validation_gate_accepts_strict_macro_f1_gain():
+    from adaptation.validation import evaluate_candidate
+
+    class FixedProbabilityModel:
+        classes_ = np.array([0, 1])
+
+        def __init__(self, probabilities):
+            self.probabilities = np.asarray(probabilities, dtype=float)
+
+        def predict_proba(self, X):
+            return self.probabilities[:len(X)]
+
+    validation = pd.DataFrame({"feature": [0, 1, 2, 3], "label": [0, 0, 1, 1]})
+    incumbent = FixedProbabilityModel([[0.9, 0.1], [0.4, 0.6], [0.4, 0.6], [0.1, 0.9]])
+    candidate = FixedProbabilityModel([[0.9, 0.1], [0.8, 0.2], [0.2, 0.8], [0.1, 0.9]])
+    result = evaluate_candidate(incumbent, candidate, validation, ["feature"])
+    assert result["accepted"] is True
+    assert result["deltas"]["macro_f1"] >= 0.01
+
+
+def test_validation_gate_rejects_no_macro_f1_improvement():
+    from adaptation.validation import evaluate_candidate
+
+    class FixedProbabilityModel:
+        classes_ = np.array([0, 1])
+
+        def __init__(self, probabilities):
+            self.probabilities = np.asarray(probabilities, dtype=float)
+
+        def predict_proba(self, X):
+            return self.probabilities[:len(X)]
+
+    validation = pd.DataFrame({"feature": [0, 1, 2, 3], "label": [0, 0, 1, 1]})
+    probs = [[0.9, 0.1], [0.8, 0.2], [0.2, 0.8], [0.1, 0.9]]
+    result = evaluate_candidate(
+        FixedProbabilityModel(probs), FixedProbabilityModel(probs), validation, ["feature"]
+    )
+    assert result["accepted"] is False
+    assert result["checks"]["macro_f1_improved"] is False
+
+
+def test_validation_gate_rejects_phishing_recall_regression():
+    from adaptation.validation import evaluate_candidate
+
+    class FixedProbabilityModel:
+        classes_ = np.array([0, 1])
+
+        def __init__(self, probabilities):
+            self.probabilities = np.asarray(probabilities, dtype=float)
+
+        def predict_proba(self, X):
+            return self.probabilities[:len(X)]
+
+    validation = pd.DataFrame({"feature": range(6), "label": [0, 0, 0, 1, 1, 1]})
+    incumbent = FixedProbabilityModel([[.9,.1], [.9,.1], [.9,.1], [.1,.9], [.1,.9], [.1,.9]])
+    candidate = FixedProbabilityModel([[.9,.1], [.9,.1], [.9,.1], [.9,.1], [.9,.1], [.1,.9]])
+    result = evaluate_candidate(incumbent, candidate, validation, ["feature"])
+    assert result["accepted"] is False
+    assert result["checks"]["phishing_recall_preserved"] is False
+
+
+def test_validation_gate_rejects_non_finite_probabilities():
+    from adaptation.validation import evaluate_candidate
+
+    class FixedProbabilityModel:
+        classes_ = np.array([0, 1])
+
+        def __init__(self, probabilities):
+            self.probabilities = np.asarray(probabilities, dtype=float)
+
+        def predict_proba(self, X):
+            return np.tile(self.probabilities, (len(X), 1))
+
+    validation = pd.DataFrame({"feature": [0, 1], "label": [0, 1]})
+    valid = FixedProbabilityModel([0.5, 0.5])
+    invalid = FixedProbabilityModel([np.nan, np.nan])
+    with pytest.raises(ValueError, match="non-finite"):
+        evaluate_candidate(valid, invalid, validation, ["feature"])
+
+
+def test_pipeline_rejects_candidate_before_commit_and_preserves_replay(tmp_path, monkeypatch):
+    from adaptation.validation import evaluate_candidate  # noqa: F401 - verifies module import
+
+    class FixedProbabilityModel:
+        feature_names_in_ = np.array(FEATURE_COLUMNS)
+        classes_ = np.array([0, 1])
+
+        def __init__(self, invert=False):
+            self.invert = invert
+
+        def predict_proba(self, X):
+            values = np.asarray(X[FEATURE_COLUMNS[0]], dtype=float)
+            phish = (values >= 0.5).astype(float)
+            if self.invert:
+                phish = 1.0 - phish
+            return np.column_stack([1.0 - phish, phish])
+
+    validation_path = tmp_path / "validation.csv"
+    validation = pd.DataFrame(np.zeros((4, len(FEATURE_COLUMNS))), columns=FEATURE_COLUMNS)
+    validation[FEATURE_COLUMNS[0]] = [0.0, 0.1, 0.9, 1.0]
+    validation["label"] = [0, 0, 1, 1]
+    validation.to_csv(validation_path, index=False)
+
+    incumbent = FixedProbabilityModel(invert=False)
+    updater = ModelUpdater(base_estimator=incumbent)
+    adapter = AdaptationPipeline(
+        config=AdaptationConfig(
+            label_mode="analyst_verified", validation_enabled=True,
+            validation_data_path=str(validation_path),
+        ),
+        model_updater=updater,
+    )
+    candidate = FixedProbabilityModel(invert=True)
+    aborted = []
+    committed = []
+    monkeypatch.setattr(updater, "prepare_update", lambda **kwargs: {
+        "success": True, "candidate": candidate, "temp_path": "", "target_path": "",
+        "new_version": "v1", "previous_version": "v0", "counts": {}, "total_samples": 2,
+    })
+    monkeypatch.setattr(updater, "abort_staged_update", lambda staged: aborted.append(True))
+    monkeypatch.setattr(updater, "commit_staged_update", lambda staged: committed.append(True))
+
+    incoming = pd.DataFrame(np.zeros((2, len(FEATURE_COLUMNS))), columns=FEATURE_COLUMNS)
+    incoming[FEATURE_COLUMNS[0]] = [0.0, 1.0]
+    result = adapter.run_adaptation(
+        {"drift_detected": True},
+        {"window_id": "validation-reject", "features": incoming, "urls": None, "labels": [0, 1]},
+        pipeline=incumbent,
+    )
+    assert result["status"] == "skipped"
+    assert result["updated"] is False
+    assert result["model"] is incumbent
+    assert result["validation_result"]["accepted"] is False
+    assert aborted == [True]
+    assert committed == []
+    assert len(adapter.replay_buffer) == 0
+
+
+
+def test_pipeline_commits_candidate_that_passes_validation(tmp_path, monkeypatch):
+    class FixedProbabilityModel:
+        feature_names_in_ = np.array(FEATURE_COLUMNS)
+        classes_ = np.array([0, 1])
+
+        def __init__(self, invert=False):
+            self.invert = invert
+
+        def predict_proba(self, X):
+            values = np.asarray(X[FEATURE_COLUMNS[0]], dtype=float)
+            phish = (values >= 0.5).astype(float)
+            if self.invert:
+                phish = 1.0 - phish
+            return np.column_stack([1.0 - phish, phish])
+
+    validation_path = tmp_path / "validation.csv"
+    validation = pd.DataFrame(
+        np.zeros((4, len(FEATURE_COLUMNS))),
+        columns=FEATURE_COLUMNS,
+    )
+    validation[FEATURE_COLUMNS[0]] = [0.0, 0.1, 0.9, 1.0]
+    validation["label"] = [0, 0, 1, 1]
+    validation.to_csv(validation_path, index=False)
+
+    # Incumbent is deliberately incorrect; candidate is correct.
+    incumbent = FixedProbabilityModel(invert=True)
+    candidate = FixedProbabilityModel(invert=False)
+
+    updater = ModelUpdater(base_estimator=incumbent)
+    adapter = AdaptationPipeline(
+        config=AdaptationConfig(
+            label_mode="analyst_verified",
+            validation_enabled=True,
+            validation_data_path=str(validation_path),
+        ),
+        model_updater=updater,
+    )
+
+    aborted = []
+    committed = []
+
+    monkeypatch.setattr(
+        updater,
+        "prepare_update",
+        lambda **kwargs: {
+            "success": True,
+            "candidate": candidate,
+            "temp_path": "",
+            "target_path": "",
+            "new_version": "v1",
+            "previous_version": "v0",
+            "counts": {},
+            "total_samples": 2,
+        },
+    )
+
+    monkeypatch.setattr(
+        updater,
+        "abort_staged_update",
+        lambda staged: aborted.append(True),
+    )
+
+    def fake_commit(staged):
+        committed.append(True)
+        return {
+            "model": candidate,
+            "model_path": "",
+            "current_version": "v1",
+            "previous_version": "v0",
+            "samples_used": 2,
+            "new_samples_used": 2,
+            "replay_samples_used": 0,
+            "reason": "Candidate passed validation and was committed.",
+        }
+
+    monkeypatch.setattr(updater, "commit_staged_update", fake_commit)
+
+    incoming = pd.DataFrame(
+        np.zeros((2, len(FEATURE_COLUMNS))),
+        columns=FEATURE_COLUMNS,
+    )
+    incoming[FEATURE_COLUMNS[0]] = [0.0, 1.0]
+
+    result = adapter.run_adaptation(
+        {"drift_detected": True},
+        {
+            "window_id": "validation-accept",
+            "features": incoming,
+            "urls": None,
+            "labels": [0, 1],
+        },
+        pipeline=incumbent,
+    )
+
+    assert result["status"] == "performed"
+    assert result["updated"] is True
+    assert result["model"] is candidate
+    assert result["model_version"] == "v1"
+    assert result["validation_result"]["accepted"] is True
+    assert committed == [True]
+    assert aborted == []
