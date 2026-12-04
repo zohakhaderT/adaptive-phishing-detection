@@ -54,6 +54,8 @@ class AdaptationConfig:
     validation_data_path: Optional[str] = None
     validation_macro_f1_min_improvement: float = 0.01
     validation_max_recall_drop: float = 0.02
+    # Maximum majority/minority pseudo-label count ratio allowed per incoming batch.
+    pseudo_label_max_class_imbalance_ratio: float = 4.0
 
     # Offline experimental URL transformation types (not used in training).
     supported_transformations: List[str] = field(
@@ -103,6 +105,9 @@ class AdaptationConfig:
             raise ValueError("validation_macro_f1_min_improvement must be > 0")
         if not (0.0 <= float(self.validation_max_recall_drop) <= 1.0):
             raise ValueError("validation_max_recall_drop must be in [0.0, 1.0]")
+        ratio = float(self.pseudo_label_max_class_imbalance_ratio)
+        if not (ratio >= 1.0 and ratio < float("inf")):
+            raise ValueError("pseudo_label_max_class_imbalance_ratio must be finite and >= 1.0")
 
 
 def load_config_from_yaml(yaml_path: str = "config.yaml") -> AdaptationConfig:
@@ -161,7 +166,7 @@ def load_config_from_yaml(yaml_path: str = "config.yaml") -> AdaptationConfig:
     # Normalize YAML scalar types before dataclass validation.
     float_fields = (
         "confidence_threshold", "validation_macro_f1_min_improvement",
-        "validation_max_recall_drop",
+        "validation_max_recall_drop", "pseudo_label_max_class_imbalance_ratio",
     )
     int_fields = (
         "replay_buffer_capacity", "min_new_samples_for_update",

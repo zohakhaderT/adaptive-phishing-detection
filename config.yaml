@@ -13,6 +13,8 @@ drift:
 
 adaptation:
   enabled: true
+  # Reject pseudo-label batches above this majority/minority class ratio.
+  pseudo_label_max_class_imbalance_ratio: 4.0
 
 replay:
   enabled: true
