@@ -56,7 +56,7 @@ class Config:
     label_budget: float = 0.05       # fraction of a drifted window whose labels get verified
     min_labels: int = 20
     detector: str = "m2"           # auto | m2 | stand-in | pkg.module:function
-    adaptation: str = "auto"         # auto | stand-in | pkg.module:function (Member 3)
+    adaptation: str = "m3"         # auto | stand-in | pkg.module:function (Member 3)
     out_dir: str = "evaluation/results"
     log_predictions: str = "sample"  # all | sample | none
     publish: str = "adaptive"        # strategy whose logs the backend/dashboard read
