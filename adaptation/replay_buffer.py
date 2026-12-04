@@ -29,7 +29,14 @@ from .verification import (
 class ReplayBuffer:
     """Bounded, deduplicated replay buffer with verified/pseudo provenance."""
 
-    _EVAL_SPLITS = {"test", "eval", "evaluation", "holdout"}
+    _EVAL_SPLITS = {
+        "test", "eval", "evaluation", "validation", "valid",
+        "holdout", "heldout", "held_out", "hold-out", "held-out", "hold_out",
+        "stream_test", "test_stream", "stream_holdout", "holdout_stream",
+        "heldout_stream", "held_out_stream", "held-out-stream", "stream_heldout",
+        "future", "future_stream", "untouched_test"
+
+    }
 
     def __init__(
         self,
@@ -57,10 +64,22 @@ class ReplayBuffer:
 
     @classmethod
     def _is_eval_sample(cls, sample: Dict[str, Any]) -> bool:
-        if sample.get("is_eval") is True or sample.get("eval_only") is True:
-            return True
-        split = str(sample.get("split", "")).strip().lower()
-        return split in cls._EVAL_SPLITS
+        """Reject evaluation and held-out partitions from replay/training."""
+        forbidden_flags = (
+            "is_eval", "eval_only", "evaluation_only", "is_holdout",
+            "is_heldout", "is_held_out", "held_out", "is_test",
+            "held_out_stream", "is_held_out_stream", "is_future_stream",
+        )
+        for flag in forbidden_flags:
+            value = sample.get(flag)
+            if value is True or (isinstance(value, str) and value.strip().lower() in {"1", "true", "yes"}):
+                return True
+        split_fields = ("split", "validation_split", "grouped_split", "stream_partition", "stream_split", "stream_role", "stream_status", "partition", "dataset_role", "data_role")
+        for field in split_fields:
+            value = str(sample.get(field, "")).strip().lower().replace(" ", "_")
+            if value in cls._EVAL_SPLITS:
+                return True
+        return False
 
     def _dedup_key(self, sample: Dict[str, Any], features: Optional[List[float]]) -> str:
         url = sample.get("url")
@@ -131,11 +150,19 @@ class ReplayBuffer:
             "window_id": sample.get("window_id"),
             "verified": bool(verified),
             "is_pseudo_label": bool(not verified),
-            "label_source": "verified" if verified else "pseudo",
+            "label_source": ((sample.get("label_source") or "verified") if verified else "pseudo"),
+            "verification_method": sample.get("verification_method"),
             "confidence": sample.get("confidence"),
             "sample_type": "replay",
             "_dedup_key": key,
         }
+        # Retain audit metadata for historical replay provenance. Label provenance
+        # is canonicalized above and is never inferred from a pseudo-label.
+        for field in ("timestamp", "split", "validation_split", "grouped_split", "source", "sample_id", "stream_id", "verification_method"):
+            if sample.get(field) is not None:
+                record[field] = sample[field]
+        if verified:
+            record["verification_status"] = "verified"
 
         if key in self._key_to_index:
             existing_idx = self._key_to_index[key]
@@ -184,6 +211,8 @@ class ReplayBuffer:
         exclude_urls: Optional[Iterable[str]] = None,
         feature_columns: Optional[Sequence[str]] = None,
         balanced: bool = True,
+        verified_only: bool = False,
+        require_both_classes: bool = False,
     ) -> List[Dict[str, Any]]:
         """Retrieve eligible replay samples, optionally excluding current-window URLs."""
         excluded: Set[str] = {
@@ -193,6 +222,10 @@ class ReplayBuffer:
 
         eligible: List[Dict[str, Any]] = []
         for rec in self._buffer:
+            if self._is_eval_sample(rec):
+                continue
+            if verified_only and not is_sample_verified(rec):
+                continue
             url = rec.get("url")
             if url and url in excluded:
                 continue
@@ -210,12 +243,21 @@ class ReplayBuffer:
             copy_rec["sample_type"] = "replay"
             eligible.append(copy_rec)
 
+        if require_both_classes:
+            verified_classes = {
+                int(item["label"]) for item in eligible if is_sample_verified(item)
+            }
+            if verified_classes != {LABEL_LEGITIMATE, LABEL_PHISHING}:
+                return []
+            if limit is not None and limit < 2:
+                raise ValueError("replay sample limit must be at least 2 to retain both verified classes")
+
         if limit is None or limit >= len(eligible):
             return eligible
         if limit <= 0:
             return []
 
-        if not balanced:
+        if not balanced and not require_both_classes:
             return eligible[-limit:]
 
         # Balanced selection across class 0 (Legitimate) and class 1 (Phishing),

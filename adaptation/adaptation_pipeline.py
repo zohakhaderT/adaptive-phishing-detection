@@ -553,6 +553,8 @@ class AdaptationPipeline:
                 limit=self.config.replay_sample_limit,
                 exclude_urls=incoming_urls,
                 feature_columns=feature_columns,
+                verified_only=(self.config.label_mode == "analyst_verified"),
+                require_both_classes=(self.config.label_mode == "analyst_verified"),
             )
 
             # Apply class-balance guard to incoming pseudo-labels + replay samples.
