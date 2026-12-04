@@ -66,11 +66,15 @@ class AdaptationPipeline:
             extra_trees=self.config.extra_trees,
             retrain_from_scratch=self.config.retrain_from_scratch,
         )
-        self.replay_buffer = replay_buffer or ReplayBuffer(
-            capacity=self.config.replay_buffer_capacity,
-            storage_path=self.config.replay_buffer_path,
-            allow_pseudo_labels=self.config.allow_pseudo_labels_in_replay,
-        )
+        self.replay_buffer = (
+    replay_buffer
+    if replay_buffer is not None
+    else ReplayBuffer(
+        capacity=self.config.replay_buffer_capacity,
+        storage_path=self.config.replay_buffer_path,
+        allow_pseudo_labels=self.config.allow_pseudo_labels_in_replay,
+    )
+)
         self.trainer = trainer
         self.validation_data = None
         # Defer loading until the first call, when the active model's feature schema is known.
@@ -878,8 +882,6 @@ class AdaptationPipeline:
 
 
 _default_pipeline = AdaptationPipeline()
-
-
 def get_default_pipeline() -> AdaptationPipeline:
     """Return the module-level stateful AdaptationPipeline instance."""
     return _default_pipeline

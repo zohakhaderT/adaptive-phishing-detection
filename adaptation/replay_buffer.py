@@ -86,7 +86,7 @@ class ReplayBuffer:
         if isinstance(url, str) and url.strip():
             return f"url:{url.strip()}"
         if features is not None:
-            sig = ",".join(f"{v:.6g}" for v in features)
+            sig = ",".join(f"{float(v):.17g}" for v in features)
             return f"feat:{sig}"
         raise ValueError("Sample must provide a non-empty 'url' or 'features'.")
 
