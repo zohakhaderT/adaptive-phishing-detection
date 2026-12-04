@@ -49,6 +49,12 @@ class AdaptationConfig:
     model_storage_dir: Optional[str] = None
     replay_buffer_path: Optional[str] = None
 
+    # Independent candidate-validation gate; enable after preparing local artifacts.
+    validation_enabled: bool = False
+    validation_data_path: Optional[str] = None
+    validation_macro_f1_min_improvement: float = 0.01
+    validation_max_recall_drop: float = 0.02
+
     # Offline experimental URL transformation types (not used in training).
     supported_transformations: List[str] = field(
         default_factory=lambda: [
@@ -91,6 +97,12 @@ class AdaptationConfig:
             raise ValueError("extra_trees must be >= 1")
         if self.max_review_queue_size < 1:
             raise ValueError("max_review_queue_size must be >= 1")
+        if self.validation_enabled and not self.validation_data_path:
+            raise ValueError("validation_data_path is required when validation_enabled is True")
+        if float(self.validation_macro_f1_min_improvement) <= 0.0:
+            raise ValueError("validation_macro_f1_min_improvement must be > 0")
+        if not (0.0 <= float(self.validation_max_recall_drop) <= 1.0):
+            raise ValueError("validation_max_recall_drop must be in [0.0, 1.0]")
 
 
 def load_config_from_yaml(yaml_path: str = "config.yaml") -> AdaptationConfig:
@@ -147,7 +159,10 @@ def load_config_from_yaml(yaml_path: str = "config.yaml") -> AdaptationConfig:
         cfg.allow_pseudo_labels_in_replay = bool(replay_cfg["allow_pseudo_labels"])
 
     # Normalize YAML scalar types before dataclass validation.
-    float_fields = ("confidence_threshold",)
+    float_fields = (
+        "confidence_threshold", "validation_macro_f1_min_improvement",
+        "validation_max_recall_drop",
+    )
     int_fields = (
         "replay_buffer_capacity", "min_new_samples_for_update",
         "min_samples_for_update", "extra_trees", "random_seed",
@@ -155,7 +170,7 @@ def load_config_from_yaml(yaml_path: str = "config.yaml") -> AdaptationConfig:
     )
     optional_int_fields = ("replay_sample_limit",)
     bool_fields = (
-        "allow_pseudo_labels_in_replay", "retrain_from_scratch",
+        "allow_pseudo_labels_in_replay", "retrain_from_scratch", "validation_enabled",
     )
     try:
         for field_name in float_fields:

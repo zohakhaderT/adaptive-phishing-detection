@@ -1,0 +1,114 @@
+"""Independent validation gate for staged adaptation candidates.
+
+Validation data must be produced by ``prepare_validation.py`` and must never be
+added to adaptation training or replay memory.
+"""
+
+from pathlib import Path
+from typing import Any, Dict, Sequence
+
+import numpy as np
+import pandas as pd
+from sklearn.metrics import accuracy_score, f1_score, recall_score
+
+
+def load_validation_data(path: str, feature_columns: Sequence[str]) -> pd.DataFrame:
+    """Load and validate a fixed CSV containing canonical features and label."""
+    if not path:
+        raise ValueError("validation_data_path is required when validation is enabled.")
+    source = Path(path)
+    if not source.is_file():
+        raise FileNotFoundError(f"Validation dataset not found: {source}")
+    frame = pd.read_csv(source)
+    required = list(feature_columns) + ["label"]
+    missing = [column for column in required if column not in frame.columns]
+    if missing:
+        raise ValueError(f"Validation dataset is missing required columns: {missing}")
+    frame = frame.loc[:, required].copy()
+    frame[list(feature_columns)] = frame[list(feature_columns)].apply(pd.to_numeric, errors="coerce")
+    if not np.isfinite(frame[list(feature_columns)].to_numpy(dtype=float)).all():
+        raise ValueError("Validation features must contain only finite numeric values.")
+    labels = pd.to_numeric(frame["label"], errors="coerce")
+    if labels.isna().any() or not set(labels.unique()).issubset({0, 1}):
+        raise ValueError("Validation labels must contain only 0=legitimate and 1=phishing.")
+    if set(labels.unique()) != {0, 1}:
+        raise ValueError("Validation data must contain both classes 0 and 1.")
+    frame["label"] = labels.astype(int)
+    return frame
+
+
+def _model_metrics(model: Any, X: pd.DataFrame, y_true: np.ndarray) -> Dict[str, float]:
+    if not hasattr(model, "predict_proba"):
+        raise ValueError("Validation model must expose predict_proba().")
+    classes = np.asarray(getattr(model, "classes_", []))
+    if classes.ndim != 1 or set(classes.tolist()) != {0, 1}:
+        raise ValueError("Validation model classes_ must contain exactly labels [0, 1].")
+
+    probabilities = np.asarray(model.predict_proba(X), dtype=float)
+    if probabilities.shape != (len(X), len(classes)):
+        raise ValueError(
+            f"predict_proba returned shape {probabilities.shape}; expected {(len(X), len(classes))}."
+        )
+    if not np.isfinite(probabilities).all():
+        raise ValueError("Model produced non-finite validation probabilities.")
+    if (probabilities < 0.0).any() or (probabilities > 1.0).any():
+        raise ValueError("Model produced probabilities outside [0, 1].")
+    if not np.allclose(probabilities.sum(axis=1), 1.0, atol=1e-3):
+        raise ValueError("Model probability rows must sum to 1.")
+
+    predictions = classes[np.argmax(probabilities, axis=1)].astype(int)
+    recalls = recall_score(y_true, predictions, labels=[0, 1], average=None, zero_division=0)
+    return {
+        "macro_f1": float(f1_score(y_true, predictions, labels=[0, 1], average="macro", zero_division=0)),
+        "legitimate_recall": float(recalls[0]),
+        "phishing_recall": float(recalls[1]),
+        "accuracy": float(accuracy_score(y_true, predictions)),
+    }
+
+
+def evaluate_candidate(
+    incumbent: Any,
+    candidate: Any,
+    validation_frame: pd.DataFrame,
+    feature_columns: Sequence[str],
+    min_macro_f1_improvement: float = 0.01,
+    max_recall_drop: float = 0.02,
+) -> Dict[str, Any]:
+    """Compare incumbent and candidate on the same untouched validation rows."""
+    columns = list(feature_columns)
+    if "label" not in validation_frame.columns:
+        raise ValueError("Validation frame must contain a 'label' column.")
+    missing = [column for column in columns if column not in validation_frame.columns]
+    if missing:
+        raise ValueError(f"Validation frame is missing features: {missing}")
+    y_true = validation_frame["label"].to_numpy(dtype=int)
+    if set(np.unique(y_true).tolist()) != {0, 1}:
+        raise ValueError("Validation data must contain both classes 0 and 1.")
+    X = validation_frame.loc[:, columns]
+
+    incumbent_metrics = _model_metrics(incumbent, X, y_true)
+    candidate_metrics = _model_metrics(candidate, X, y_true)
+    deltas = {
+        key: candidate_metrics[key] - incumbent_metrics[key]
+        for key in ("macro_f1", "legitimate_recall", "phishing_recall", "accuracy")
+    }
+    checks = {
+        "macro_f1_improved": deltas["macro_f1"] >= float(min_macro_f1_improvement),
+        "legitimate_recall_preserved": deltas["legitimate_recall"] >= -float(max_recall_drop),
+        "phishing_recall_preserved": deltas["phishing_recall"] >= -float(max_recall_drop),
+    }
+    accepted = all(checks.values())
+    failed = [name for name, passed in checks.items() if not passed]
+    reason = (
+        "Candidate passed the independent validation gate."
+        if accepted else "Candidate rejected by validation gate: " + ", ".join(failed) + "."
+    )
+    return {
+        "accepted": accepted,
+        "reason": reason,
+        "incumbent_metrics": incumbent_metrics,
+        "candidate_metrics": candidate_metrics,
+        "deltas": deltas,
+        "checks": checks,
+        "validation_samples": int(len(validation_frame)),
+    }
