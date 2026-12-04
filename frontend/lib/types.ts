@@ -13,6 +13,9 @@ export interface SystemStatus {
   urlsAnalyzed: number;
   lastAdaptation: string;
   modelVersion: string;
+  servedVersion: string;
+  lastPipelineVersion: string | null;
+  versionMismatch: boolean;
   backendConnected: boolean;
   dataSource: DataSource;
 }
