@@ -58,10 +58,6 @@ adaptation:
   validation_max_recall_drop: 0.02
 
 replay:
-<<<<<<< HEAD
-  buffer_size: 1000
-=======
   enabled: true
   buffer_size: 1000
   storage_path: "data/replay/replay_buffer.json"
->>>>>>> origin/member3-adaptation

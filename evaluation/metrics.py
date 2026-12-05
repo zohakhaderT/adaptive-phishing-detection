@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 """
 Evaluation Metrics Module for Drift Detection in Adaptive Phishing Systems.
 
@@ -22,7 +21,7 @@ false alarms occurring in stable windows; they are recorded as false positives
 and do not satisfy detection for the upcoming episode.
 """
 
-from typing import Any
+from typing import Any, Dict, Iterable
 import numpy as np
 import pandas as pd
 
@@ -374,13 +373,6 @@ def recovery(f1_by_window, onset, last_k=3):
     if len(after) < 2:
         return None
     return float(np.mean(after[-last_k:]) - min(after))
-=======
-# Offline evaluation metrics; oracle-label helpers must not enter adaptation training.
-
-from typing import Any, Dict, Iterable
-
-import numpy as np
-from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, recall_score
 
 
 def evaluate_pseudo_label_quality(
@@ -389,6 +381,8 @@ def evaluate_pseudo_label_quality(
 ) -> Dict[str, Any]:
     # Call only from an offline evaluation harness. Never pass oracle_labels to
     # AdaptationPipeline, ModelUpdater, or ReplayBuffer.
+    from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, recall_score
+
     predicted = np.asarray(list(pseudo_labels), dtype=int)
     oracle = np.asarray(list(oracle_labels), dtype=int)
     if predicted.ndim != 1 or oracle.ndim != 1 or len(predicted) != len(oracle):
@@ -411,4 +405,3 @@ def evaluate_pseudo_label_quality(
         "sample_count": int(len(oracle)),
         "per_class_recall": {"legitimate": float(recalls[0]), "phishing": float(recalls[1])},
     }
->>>>>>> origin/member3-adaptation
