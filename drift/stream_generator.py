@@ -40,7 +40,11 @@ def synthesize_feature_shift(
     random_seed: int = 42,
 ) -> pd.DataFrame:
     """
-    Synthesize realistic lexical feature distribution shifts on phishing/URL data.
+    Synthesize artificial lexical feature distribution shifts on phishing/URL data.
+
+    Numeric features get a random positive offset drawn from
+    Normal(mean * (shift_magnitude - 1) + std, 0.5 * std), clipped at 0 and rounded
+    for integer columns. Values are NOT simply multiplied by shift_magnitude.
 
     Simulates tactical evasions employed by phishing adversaries:
     - Path and URL length expansion (obfuscation, deeply nested directories).

@@ -98,7 +98,11 @@ def main():
         print(f"  - {fname:<35} : {status} {size_str}")
 
     print("=" * 75)
-    print("[+] Member 2 Drift Detection Module is 100% verified and operational.")
+    missing = [name for name in expected_files if not (results_dir / name).exists()]
+    if missing:
+        print(f"[!] Run finished, but {len(missing)} expected file(s) are missing: {', '.join(missing)}")
+    else:
+        print("[+] Run finished; all expected files are present.")
     print("=" * 75)
 
 
