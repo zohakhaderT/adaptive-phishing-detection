@@ -118,6 +118,8 @@ python evaluation/summarise_seeds.py
 ### The base model learned a dataset shortcut
 **External test (URL-Phish, 114,634 URLs after removing URLs already in PhiUSIIL):** the base model flagged 94.0% of legitimate URLs as phishing (phishing recall 98.6%, macro F1 0.187). Every legitimate `http://` URL was flagged. A candidate model trained with extra legitimate URLs still flagged 91.6% and is not used. See `evaluation/M1_REVIEWER_INVESTIGATION.md`.
 
+**Experiment (`python -m models.train_mixed`, not used by the app):** adding LegitPhish and 60% of URL-Phish domains to training lowered false positives on the held-out URL-Phish domains from 94.0% to 8.7%, but phishing recall on the PhiUSIIL test fell from 99.2% to 85.5%. Part of the gain comes from URL formatting (trailing slashes), and many legitimate deep links are still flagged. URL-Phish is no longer an independent test for this candidate.
+
 **Do not quote the 99.6% grouped accuracy as real-world performance.**
 
 - In the dataset, every legitimate URL is an `https://www.<domain>` homepage with no path or query.
