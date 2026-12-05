@@ -4,6 +4,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
+# Repository root: parent of the adaptation package.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def resolve_repo_path(value: Optional[str]) -> Optional[str]:
+    """Resolve relative paths against the repository root."""
+    if value is None or not str(value).strip():
+        return value
+
+    path = Path(value).expanduser()
+
+    if not path.is_absolute():
+        path = REPO_ROOT / path
+
+    return str(path.resolve())
+
 
 @dataclass
 class AdaptationConfig:
@@ -54,6 +70,8 @@ class AdaptationConfig:
     validation_data_path: Optional[str] = None
     validation_macro_f1_min_improvement: float = 0.01
     validation_max_recall_drop: float = 0.02
+    # Maximum majority/minority pseudo-label count ratio allowed per incoming batch.
+    pseudo_label_max_class_imbalance_ratio: float = 4.0
 
     # Offline experimental URL transformation types (not used in training).
     supported_transformations: List[str] = field(
@@ -70,6 +88,15 @@ class AdaptationConfig:
     max_review_queue_size: int = 1000
 
     def __post_init__(self) -> None:
+                # Resolve configured paths against the repository root.
+        for field_name in (
+            "model_storage_dir",
+            "replay_buffer_path",
+            "validation_data_path",
+        ):
+            value = getattr(self, field_name)
+            if value is not None and str(value).strip():
+                setattr(self, field_name, resolve_repo_path(value))
         if self.label_mode not in ("pseudo", "verified", "analyst_verified"):
             raise ValueError(
                 "label_mode must be 'pseudo', 'verified', or 'analyst_verified', "
@@ -103,6 +130,9 @@ class AdaptationConfig:
             raise ValueError("validation_macro_f1_min_improvement must be > 0")
         if not (0.0 <= float(self.validation_max_recall_drop) <= 1.0):
             raise ValueError("validation_max_recall_drop must be in [0.0, 1.0]")
+        ratio = float(self.pseudo_label_max_class_imbalance_ratio)
+        if not (ratio >= 1.0 and ratio < float("inf")):
+            raise ValueError("pseudo_label_max_class_imbalance_ratio must be finite and >= 1.0")
 
 
 def load_config_from_yaml(yaml_path: str = "config.yaml") -> AdaptationConfig:
@@ -111,7 +141,7 @@ def load_config_from_yaml(yaml_path: str = "config.yaml") -> AdaptationConfig:
     Missing files retain dataclass defaults. Invalid YAML or invalid configured
     values raise a clear error instead of silently reverting to defaults.
     """
-    path = Path(yaml_path)
+    path = Path(resolve_repo_path(yaml_path))
     cfg = AdaptationConfig()
     if not path.exists():
         return cfg
@@ -161,7 +191,7 @@ def load_config_from_yaml(yaml_path: str = "config.yaml") -> AdaptationConfig:
     # Normalize YAML scalar types before dataclass validation.
     float_fields = (
         "confidence_threshold", "validation_macro_f1_min_improvement",
-        "validation_max_recall_drop",
+        "validation_max_recall_drop", "pseudo_label_max_class_imbalance_ratio",
     )
     int_fields = (
         "replay_buffer_capacity", "min_new_samples_for_update",

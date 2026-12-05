@@ -30,9 +30,10 @@ from features.feature_extractor import FEATURE_COLUMNS, extract_features
 
 @pytest.fixture(autouse=True)
 def _clean_default_pipeline():
-    reset_default_pipeline()
+    test_config = AdaptationConfig(validation_enabled=False)
+    reset_default_pipeline(config=test_config)
     yield
-    reset_default_pipeline()
+    reset_default_pipeline(config=test_config)
 
 
 def _train_real_xgb_on_member1_features() -> XGBClassifier:
@@ -743,11 +744,16 @@ replay:
         encoding="utf-8",
     )
     cfg = load_config_from_yaml(str(config_file))
+
+    from adaptation.config import REPO_ROOT
+
     assert cfg.random_seed == 7
     assert cfg.confidence_threshold == 0.91
     assert cfg.min_samples_for_update == 4
     assert cfg.replay_buffer_capacity == 23
-    assert cfg.replay_buffer_path == "state/replay.json"
+    assert cfg.replay_buffer_path == str(
+        (REPO_ROOT / "state" / "replay.json").resolve()
+    )
 
 
 
@@ -1348,3 +1354,143 @@ def test_pipeline_commits_candidate_that_passes_validation(tmp_path, monkeypatch
     assert result["validation_result"]["accepted"] is True
     assert committed == [True]
     assert aborted == []
+
+
+# Phase 1 completion: N2 acceptance safeguards.
+def test_validation_reports_balanced_accuracy_and_per_class_metrics():
+    from adaptation.validation import evaluate_candidate
+
+    class FixedModel:
+        classes_ = np.array([0, 1])
+
+        def predict_proba(self, X):
+            return np.array([[0.9, 0.1], [0.8, 0.2], [0.2, 0.8], [0.1, 0.9]])
+
+    frame = pd.DataFrame({"feature": [0, 1, 2, 3], "label": [0, 0, 1, 1]})
+    result = evaluate_candidate(FixedModel(), FixedModel(), frame, ["feature"])
+    metrics = result["candidate_metrics"]
+    assert metrics["balanced_accuracy"] == 1.0
+    assert metrics["per_class"]["legitimate"]["recall"] == 1.0
+    assert metrics["per_class"]["phishing"]["recall"] == 1.0
+    assert "balanced_accuracy_not_regressed" in result["checks"]
+
+
+def test_pseudo_label_balance_guard_rejects_one_sided_batch():
+    class OneSidedModel:
+        feature_names_in_ = np.array(FEATURE_COLUMNS)
+        classes_ = np.array([0, 1])
+
+        def predict_proba(self, X):
+            return np.tile([0.99, 0.01], (len(X), 1))
+
+    model = OneSidedModel()
+    adapter = AdaptationPipeline(
+        config=AdaptationConfig(
+            label_mode="pseudo",
+            pseudo_label_max_class_imbalance_ratio=2.0,
+        )
+    )
+    incoming = pd.DataFrame(np.zeros((4, len(FEATURE_COLUMNS))), columns=FEATURE_COLUMNS)
+    result = adapter.run_adaptation(
+        {"drift_detected": True},
+        {"window_id": "one-sided-pseudo-batch", "features": incoming, "urls": None, "labels": None},
+        pipeline=model,
+    )
+    assert result["status"] == "skipped"
+    assert result["updated"] is False
+    assert result["model"] is model
+    assert result["accepted_pseudo_labels"] == 4
+    assert result["rejected_pseudo_labels"] == 4
+    assert result["pseudo_label_metrics"]["confidence_accepted_count"] == 4
+    assert result["pseudo_label_metrics"]["accepted_for_training_count"] == 0
+    assert result["pseudo_label_metrics"]["balance_guard_passed"] is False
+    assert len(adapter.replay_buffer) == 0
+
+
+def test_pseudo_label_balance_ratio_is_configurable():
+    with pytest.raises(ValueError, match="finite and >= 1.0"):
+        AdaptationConfig(pseudo_label_max_class_imbalance_ratio=0.9)
+    config = AdaptationConfig(pseudo_label_max_class_imbalance_ratio=2.5)
+    assert config.pseudo_label_max_class_imbalance_ratio == 2.5
+
+
+def test_oracle_pseudo_label_accuracy_is_evaluation_only():
+    from evaluation.metrics import evaluate_pseudo_label_quality
+
+    report = evaluate_pseudo_label_quality(
+        pseudo_labels=[0, 0, 1, 1],
+        oracle_labels=[0, 1, 1, 1],
+    )
+    assert report["pseudo_label_accuracy"] == 0.75
+    assert report["correct_count"] == 3
+    assert report["sample_count"] == 4
+
+
+def test_n2_confidently_wrong_candidate_is_rejected_by_trusted_validation(tmp_path, monkeypatch):
+    class ConfidentlyWrongModel:
+        feature_names_in_ = np.array(FEATURE_COLUMNS)
+        classes_ = np.array([0, 1])
+
+        def predict_proba(self, X):
+            values = np.asarray(X[FEATURE_COLUMNS[0]], dtype=float)
+            wrong_phish = (values < 0.5).astype(float)
+            return np.column_stack([1.0 - wrong_phish, wrong_phish])
+
+    validation_path = tmp_path / "trusted_validation.csv"
+    validation = pd.DataFrame(np.zeros((4, len(FEATURE_COLUMNS))), columns=FEATURE_COLUMNS)
+    validation[FEATURE_COLUMNS[0]] = [0.0, 0.1, 0.9, 1.0]
+    validation["label"] = [0, 0, 1, 1]
+    validation.to_csv(validation_path, index=False)
+
+    incumbent = ConfidentlyWrongModel()
+    candidate = ConfidentlyWrongModel()
+    updater = ModelUpdater(base_estimator=incumbent)
+    adapter = AdaptationPipeline(
+        config=AdaptationConfig(
+            label_mode="pseudo",
+            validation_enabled=True,
+            validation_data_path=str(validation_path),
+            pseudo_label_max_class_imbalance_ratio=2.0,
+        ),
+        model_updater=updater,
+    )
+    committed = []
+    aborted = []
+    monkeypatch.setattr(updater, "prepare_update", lambda **kwargs: {
+        "success": True, "candidate": candidate, "temp_path": "", "target_path": "",
+        "new_version": "v1", "previous_version": "v0", "counts": {}, "total_samples": 4,
+    })
+    monkeypatch.setattr(updater, "commit_staged_update", lambda staged: committed.append(True))
+    monkeypatch.setattr(updater, "abort_staged_update", lambda staged: aborted.append(True))
+
+    incoming = pd.DataFrame(np.zeros((4, len(FEATURE_COLUMNS))), columns=FEATURE_COLUMNS)
+    incoming[FEATURE_COLUMNS[0]] = [0.0, 0.1, 0.9, 1.0]
+    result = adapter.run_adaptation(
+        {"drift_detected": True},
+        {"window_id": "N2-confidently-wrong", "features": incoming, "urls": None, "labels": None},
+        pipeline=incumbent,
+    )
+
+    assert result["status"] == "skipped"
+    assert result["updated"] is False
+    assert result["model"] is incumbent
+    assert result["accepted_pseudo_labels"] == 4
+    assert result["pseudo_label_metrics"]["balance_guard_passed"] is True
+    assert result["validation_result"]["accepted"] is False
+    assert result["validation_result"]["candidate_metrics"]["balanced_accuracy"] == 0.0
+    assert committed == []
+    assert aborted == [True]
+    assert len(adapter.replay_buffer) == 0
+
+def test_pipeline_preserves_injected_empty_replay_buffer():
+    from adaptation.replay_buffer import ReplayBuffer
+
+    replay = ReplayBuffer(capacity=100)
+
+    adapter = AdaptationPipeline(
+        config=AdaptationConfig(),
+        replay_buffer=replay,
+    )
+
+    assert adapter.replay_buffer is replay
+    assert len(adapter.replay_buffer) == 0
