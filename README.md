@@ -1,70 +1,172 @@
-# Adaptive Phishing Detection
+# Drift-Aware Adaptive Phishing URL Detection
 
-URL phishing detection pipeline using lexical/structural URL features and XGBoost, with grouped evaluation and a unified inference API.
+Detects phishing URLs from lexical and structural URL features with XGBoost, watches the incoming data for drift, and updates the model when drift is found.
+
+> **Read [Limitations](#limitations) before quoting any score.** The results come from simulated drift and simulated analyst labels, and the base model has learned a shortcut in the dataset.
+
+## How it works
+
+For each window of URLs, the pipeline:
+
+1. predicts with the current model;
+2. checks for drift (Population Stability Index, PSI);
+3. if drift is found, updates the model using a few verified labels plus replay memory;
+4. publishes the updated model for the backend (when `--models-dir` is set).
+
+| Part | Folder | Member |
+|---|---|---|
+| Data, features, base model | `features/`, `models/` | M1 |
+| Drift stream and detection | `drift/` | M2 |
+| Adaptation and replay | `adaptation/` | M3 |
+| API and web interface | `backend/`, `frontend/` | M4 |
+| Pipeline, logging, comparison | `main_pipeline.py`, `integration/`, `evaluation/` | M5 |
 
 ## Setup
 
+Tested with Python 3.13. Run all commands from the repository root.
+
 ```bash
 python -m venv .venv
-# Windows: .venv\Scripts\activate
+# Windows:     .venv\Scripts\activate
 # Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
+python -m pytest -q
 ```
 
-## Rebuilding Data and Models
+On Windows, if activation is blocked, first run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`.
 
-Obtain the raw PhiUSIIL CSV (UCI Machine Learning Repository, "PhiUSIIL Phishing URL Dataset", `PhiUSIIL_Phishing_URL_Dataset.csv`) and place it at `data/raw/PhiUSIIL_Phishing_URL_Dataset.csv` (or `data/raw/urls.csv`). It is not committed. The copy used for the committed artifacts has:
+## Run the pipeline
 
-- size 56,854,345 bytes, 235,795 rows (134,850 raw label 1 = legitimate, 100,945 raw label 0 = phishing)
-- SHA-256 `a236549cd369cd80bd478ff8e1779cbf44c58d5c3f79f7a51a1adbed7d06d1c6`
+```bash
+python main_pipeline.py --models-dir models   # real data, publishes the adapted model
+python main_pipeline.py --demo                # synthetic data, not real results
+```
 
-Check yours with `sha256sum data/raw/PhiUSIIL_Phishing_URL_Dataset.csv` before rebuilding. Then run:
+Defaults: M2 stream and detector, M3 adaptation in `analyst_verified` mode.
+
+| Option | Values |
+|---|---|
+| `--strategy` | `static`, `periodic`, `adaptive`, `all` (default) |
+| `--drift-kind` | `sudden` (default), `gradual` |
+| `--seed` | integer, default 42 |
+| `--out-dir` | default `evaluation/results` |
+| `--models-dir` | publish adapted models here (not allowed with `--demo`) |
+
+Results are written to `evaluation/results/`: `comparison.md`, `comparison.csv`, and drift and adaptation logs.
+
+## Run the backend and web interface
+
+```bash
+uvicorn backend.app:app --port 8000
+```
+
+- API docs: <http://localhost:8000/docs>
+- Active model: <http://localhost:8000/model/info>
+
+The backend serves `models/active.json` if it exists, otherwise the base model `models/xgboost_grouped.json`. It reloads a changed `active.json` on the next prediction request. See [backend/README.md](backend/README.md).
+
+In a second terminal (needs Node.js):
+
+```bash
+cd frontend
+cp .env.local.example .env.local
+npm install
+npm run dev                     # http://localhost:3000
+```
+
+Dashboard, URL Scanner and Drift Monitoring are connected to the API. The other pages are placeholders.
+
+## Experiment
+
+- **Data:** PhiUSIIL, 235,795 URLs reduced to 16 features. The stream uses only rows from the grouped test split (56,099 rows).
+- **Stream:** 12 windows of 500 URLs. Drift starts at window 5 and scales six features (URL, hostname and path length; number of digits, hyphens and subdomains) with severity 0.8.
+- **Static:** never updated.
+- **Periodic:** retrained every 4 windows on the labelled URLs of the last 3 windows.
+- **Adaptive:** updated only when drift is detected. A simulated analyst reveals the true labels of the 25 most uncertain URLs in that window. Replay memory is also seeded with 522 labelled rows (261 per class) from M3's development partition, which is separate from the stream.
+
+## Results
+
+Mean ± standard deviation over 5 seeds (0 to 4).
+
+| Drift | Strategy | Macro F1 | Phishing recall | Precision | Stream labels used |
+|---|---|---|---|---|---|
+| Sudden | Static | 0.577 ± 0.003 | 0.997 | 0.487 | 0 |
+| Sudden | Periodic | 0.794 ± 0.004 | 0.992 | 0.655 | 3000 |
+| Sudden | Adaptive | **0.908 ± 0.021** | 0.990 | 0.818 | 25 |
+| Gradual | Static | 0.688 ± 0.003 | 0.996 | 0.557 | 0 |
+| Gradual | Periodic | 0.892 ± 0.003 | 0.991 | 0.789 | 3000 |
+| Gradual | Adaptive | 0.878 ± 0.061 | 0.991 | 0.775 | about 95 |
+
+- Under sudden drift, adaptive scored higher than periodic in all 5 seeds.
+- Under gradual drift, adaptive averaged slightly below periodic and varied much more between seeds (0.79 to 0.96).
+- "Stream labels used" does not include the replay seed rows.
+
+### Reproduce
+
+PowerShell:
+
+```powershell
+foreach ($k in "sudden","gradual") { foreach ($s in 0..4) {
+  python main_pipeline.py --drift-kind $k --seed $s --out-dir "evaluation/seed_runs/${k}_$s" } }
+python evaluation/summarise_seeds.py
+```
+
+## Limitations
+
+### The base model learned a dataset shortcut
+
+**Do not quote the 99.6% grouped accuracy as real-world performance.**
+
+- In the dataset, every legitimate URL is an `https://www.<domain>` homepage with no path or query.
+- A rule with no model ("legitimate if HTTPS, has a subdomain, and has no path or query") scores 99.32% on the grouped test split, against 99.62% for XGBoost.
+- On 8 hand-picked legitimate URLs, the model marked 7 as phishing.
+- A real fix needs more varied legitimate URLs and retraining.
+
+Reproduce with `python evaluation/ablation_path_features.py`.
+
+### The experiment is a simulation
+
+- Drift is created by scaling feature values. It is not taken from real phishing campaigns.
+- Analyst labels are the dataset's own labels, assumed correct and available immediately. No person verified them.
+- Five seeds on one dataset is a small sample.
+- The stream comes from the grouped test split. Each window is scored before any of its labels are used for adaptation, but after that, those labels do enter replay. The stream is therefore not an untouched final test set.
+
+### Adaptation
+
+- Results use `analyst_verified` mode. Label-free (`pseudo`) mode is not recommended: an earlier audit found its training labels were often wrong under drift.
+- M3's candidate validation gate was not used for these results. In trials it rejected every update, because it requires an improvement on a validation set that contains no drift.
+
+### Data and evaluation
+
+- Some identical feature vectors carry both labels.
+- The grouped split prevents identical feature vectors appearing in both train and test. It is not a split by domain or by time.
+
+## Data and models
+
+`data/processed/features.csv` has the 16 features, `label` (raw convention) and `url`. The URL is not a model input. Row `i` matches row `i` in `evaluation/split_indices.csv`.
+
+> The `url` column contains real phishing URLs from the dataset. Do not open them.
+
+The committed model files are the reference. **Do not retrain unless you mean to replace them:** a rebuild on Linux with Python 3.13 gave different models, with phishing probabilities differing by up to 0.21. The committed models were built on Python 3.14.0.
+
+To rebuild anyway, download `PhiUSIIL_Phishing_URL_Dataset.csv` from the UCI Machine Learning Repository into `data/raw/`. The copy used here has SHA-256 `a236549cd369cd80bd478ff8e1779cbf44c58d5c3f79f7a51a1adbed7d06d1c6`. Then run:
 
 ```bash
 python -m features.build_features
-python -m models.train
+python -m models.train          # overwrites the committed models
 ```
 
-- `python -m features.build_features` extracts the 16 `FEATURE_COLUMNS` plus `label` and the original `url` into `data/processed/features.csv`.
-- `python -m models.train` trains both `models/xgboost_baseline.json` (stratified 80/20 split) and `models/xgboost_grouped.json` (grouped 80/20 split by identical feature vectors) with `random_state=42`, and writes `evaluation/split_indices.csv` (`row_index,baseline_split,grouped_split`). It also saves matching `.joblib` estimator artifacts for adaptation workflows.
-- Reproducibility: training uses `random_state=42` and `n_jobs=1`, and `evaluation/environment_versions.txt` records the library versions used. The committed models were built on Python 3.14.0. **Byte-for-byte reproduction of the committed `.json` models is NOT guaranteed.** A rebuild on Linux with Python 3.13.18 and the pinned libraries gave probabilities differing by up to 0.21 from the committed models, and no second-machine reproduction has been done. Treat the committed model files as the reference artifacts and do not retrain unless you intend to replace them (and tell M2-M5 if you do).
-- `data/processed/features.csv` has the 16 features, `label` (raw convention) and `url`. The `url` column is not a model input; `models.train` selects `FEATURE_COLUMNS` only. `evaluation/split_indices.csv` row `i` refers to row `i` of this file.
-- The raw label column is validated to contain both values `{0, 1}` only before conversion. Features must be numeric and finite.
+Tell the team if you do, because the validation and replay files in `data/` would need to be rebuilt too.
 
-## Canonical Inference API (for M3, M4, M5)
+## Label convention
 
-All serving uses XGBoost JSON (`models/xgboost_grouped.json` via `save_model`/`load_model`).
+| Where | Phishing | Legitimate |
+|---|---|---|
+| Raw dataset and `features.csv` | 0 | 1 |
+| Model, API and pipeline predictions | 1 | 0 |
 
-- `models.predict.predict_proba_phishing(urls_or_features) -> np.ndarray`: returns `P(phishing)` read via `model.classes_`. Accepts a single URL string, a feature mapping, a `pd.DataFrame`, or an iterable of URLs/feature mappings.
-- `models.predict.predict_label(urls_or_features, threshold=0.5) -> np.ndarray`: returns binary labels (`1 = phishing`, `0 = legitimate`).
-- `models.predict.predict_url(url) -> dict`: returns `{"prediction": "phishing" | "legitimate", "confidence": float}`.
+## Inference from Python
 
-## Label Convention
-
-- **Raw PhiUSIIL dataset**: `0 = phishing`, `1 = legitimate`
-- **Project model convention**: `0 = legitimate`, `1 = phishing` (converted via `y = (df["label"] == 0).astype(int)`)
-
-## Running Tests & Parity Verification
-
-```bash
-python -m pytest -q
-python evaluation/verify_json_prediction_parity.py
-```
-
-## Known Limitations
-
-### F-02: the model learned a dataset shortcut and scores real legitimate URLs as phishing
-
-**Do not quote the 99.6% grouped accuracy as real-world performance.** Evidence (reproduce with `python evaluation/ablation_path_features.py`; outputs in `evaluation/ablation_results.csv` and `evaluation/probe_urls.csv`):
-
-- In `data/processed/features.csv`, **100% of legitimate rows are `https://www.<domain>` homepages with no path and no query**. 0% of legitimate rows have a path or query, 0% lack a subdomain, and 100% use HTTPS. Phishing rows: 59.9% have a path or query, 13.9% have no subdomain, 48.7% use HTTPS.
-- A **no-model rule** ("legitimate iff HTTPS + has subdomain + no path/query") scores **99.32%** on the same grouped test split, versus 99.62% for the XGBoost model. The model has essentially learned this rule.
-- On 8 hand-picked legitimate probe URLs, the shipped model scores **7 of 8 as phishing**. The only one it gets right is `https://www.google.com`, which looks like a dataset row. `https://google.com` (no `www`) scores 0.9994, and `https://github.com/torvalds/linux` scores 1.0000. (The probes are hand-written, not an evaluation set.)
-- Dropping features does not fix it. Without the path features the model still gets 99.2% and still flags 7/8 probes, because `url_length`, `num_dots` and similar features still encode path and `www`. Dropping eight host- and length-related features gets 94.6% accuracy and 3/8 probes flagged, but the 16-feature schema is shared with M2/M5, and the model has still never seen a legitimate URL with a path, so its behaviour on such URLs is accidental rather than learned.
-- A real fix needs new data: legitimate URLs with paths, queries and no `www` (for example sampled from a popular-domains list with real page URLs), then retraining. That is not available in this repository: the supplied raw PhiUSIIL file contains no legitimate URL with a path or query (0 of 134,850), so **this limitation (T1) remains open**. No domain-grouped evaluation on path-bearing legitimate URLs has been run, and the grouped split above is by identical feature vector, not by domain.
-
-**Consequences for integration:** the pipeline, API and drift/adaptation plumbing are valid for testing and demos on PhiUSIIL-style data (`https://www.<domain>` for legitimate, anything else for phishing). Any claim of real-world URL classification quality is not supported by this model.
-
-### Conflicting duplicate feature vectors
-
-The dataset investigation found feature vectors associated with both labels. Grouping identical feature vectors prevents exact-vector overlap between train and test, but it cannot resolve contradictory labels for indistinguishable feature rows. The reported grouped metrics must be interpreted with this limitation; this split is not domain-level or future-time validation.
+- `models.predict.predict_url(url)` returns `{"prediction": ..., "confidence": ...}`
+- `models.predict.predict_label(urls_or_features, threshold=0.5)` returns `1` for phishing
+- `models.predict.predict_proba_phishing(urls_or_features)` returns the phishing probability

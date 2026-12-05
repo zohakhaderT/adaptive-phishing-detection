@@ -35,3 +35,5 @@ models/active.json
 models/adapted/
 models/adaptation/
 data/replay/replay_buffer.json
+
+evaluation/seed_runs/
