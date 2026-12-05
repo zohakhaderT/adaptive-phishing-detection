@@ -77,13 +77,113 @@ result = run_adaptation(
 - `adaptation_seconds` (and `adaptation_time`): elapsed seconds
 - `label_mode`, `accepted_verified_labels`, `accepted_pseudo_labels`, `rejected_uncertain_samples`, `unlabeled_ignored`, `evaluation_accuracy`, `reason`, `error`
 
+## Drift Detection & Stream Generation (Member 2 Integration)
+
+The `drift/` package is integrated into this branch and uses the shared
+canonical 16-feature schema from `features.feature_extractor`.
+
+### Package Structure
+
+```text
+drift/
+├── config.py            # DriftConfig and validated YAML loader
+├── schema.py            # Canonical feature schema and DataFrame validation
+├── drift_detector.py    # Population Stability Index (PSI) drift detection
+└── stream_generator.py  # Stable/synthetic-drift stream windows and adaptation payloads
+```
+
+### Drift Detection
+
+Use `detect_drift` to compare a reference dataset with a current stream window:
+
+```python
+from drift.drift_detector import detect_drift
+
+drift_result = detect_drift(
+    reference_data=reference_features,
+    current_window=window_features,
+    window_id=window_id,
+)
+
+if drift_result["drift_detected"]:
+    # Pass the drift event and matching window payload to the adaptation layer.
+    ...
+```
+
+The detector calculates per-feature PSI, identifies shifted features, and
+computes an aggregate drift score. Its result includes `drift_detected`,
+`drift_score`, `feature_psi`, `shifted_features`, monitored features,
+thresholds, and the aggregation method. It supports `fraction_shifted`,
+`mean`, and `max` aggregation.
+
+### Stream Generation
+
+`generate_stream` yields sequential windows and supports `none`, `sudden`,
+`gradual`, and `recurring` drift scenarios. Synthetic shifts are experimental
+distribution-shift simulations; they are not evidence of real-world phishing
+campaign performance.
+
+```python
+from drift.stream_generator import generate_stream
+
+for window in generate_stream(
+    data=feature_data,
+    drift_type="sudden",
+    drift_start_window=5,
+):
+    print(window["window_id"], window["drift_status"], window["shift_ratio"])
+```
+
+Use `window_to_adaptation_payload` to convert a generated window to the
+Member 3 adaptation contract. It keeps model features, URLs, and labels
+separate. URLs are not fabricated; for synthetically shifted windows they
+are omitted by default because the perturbed feature vectors no longer match
+the original URLs.
+
+When labels are supplied, pass `label_convention` explicitly:
+- `"project"`: labels already use `0 = legitimate, 1 = phishing`.
+- `"raw_phiusiil"`: raw PhiUSIIL labels use `0 = phishing, 1 = legitimate`
+  and are converted to the project convention.
+
+Do not pass ground-truth labels into pseudo-label adaptation. Select the
+appropriate adaptation label mode and provenance for the experiment.
+
+### Drift Configuration
+
+`load_drift_config()` reads the `project`, `stream`, and `drift` sections
+from the repository's `config.yaml`. The checked-in configuration currently
+sets a 500-row stream window, PSI feature threshold `0.20`, aggregate drift
+threshold `0.25`, 10 bins, epsilon `1e-6`, and `fraction_shifted`
+aggregation. It monitors the canonical 16 URL features.
+
+The drift loader and adaptation loader read their respective sections of the
+same YAML file:
+- `drift.config.load_drift_config`: project seed, stream, and drift settings.
+- `adaptation.config.load_config_from_yaml`: project seed, adaptation, and
+  replay settings.
+
+### Drift-to-Adaptation Flow
+
+1. Prepare the reference feature DataFrame and stream feature DataFrame using
+   the canonical feature schema.
+2. Generate or receive a stream window.
+3. Call `detect_drift(reference_data, current_window, window_id)`.
+4. If drift is detected, convert the corresponding window with
+   `window_to_adaptation_payload`.
+5. Pass the drift result, payload, and current model to
+   `run_adaptation`, observing the configured label mode and validation gate.
+
 ## Running Tests
 
-From the repository root:
+From the repository root, run the integrated adaptation, replay, pipeline,
+drift-detection, and stream-generation test suites:
 
 ```bash
-python -m pytest tests/test_adaptation.py -v
+python -m pytest tests/test_adaptation.py tests/test_phase2_replay.py tests/test_pipeline.py tests/test_drift_detector.py tests/test_stream_generator.py -q
 ```
+
+The branch's integrated test run completed with **108 passed** in the local
+environment. Re-run the command after making code or configuration changes.
 
 ## Current Limitations
 - When `labels=None`, adaptation relies on high-confidence pseudo-labels from the current model; if severe drift makes the model confidently wrong or leaves all predictions uncertain, pseudo-labeling cannot recover without verified feedback.
@@ -92,19 +192,21 @@ python -m pytest tests/test_adaptation.py -v
 
 ## Independent Candidate Validation Gate (Phase 3)
 
-The optional validation gate compares each staged candidate with the incumbent
+The validation gate compares each staged candidate with the incumbent
 on one fixed, independent validation set before any model or replay commit.
-It accepts only when macro F1 improves by at least 0.01 and neither legitimate
-recall nor phishing recall drops by more than 0.02. Invalid probability outputs
-or validation data without both classes fail safely. A rejected candidate is
-aborted and the incumbent model/replay state remains active.
+The checked-in `config.yaml` enables this gate and sets the required macro-F1
+improvement to `0.001` and the maximum per-class recall drop to `0.02`.
+These are experimental configuration thresholds, not universal performance
+guarantees. Invalid probability outputs or validation data without both
+classes fail safely. A rejected candidate is aborted and the incumbent
+model/replay state remains active.
 
-The gate is disabled by default until local validation artifacts are prepared.
-Ensure `data/processed/features.csv` is available locally, then run:
+The checked-in configuration points to
+`data/validation/validation.csv`. Confirm that the configured validation
+artifacts are available in the environment before running adaptation. The
+preparation workflow is:
 
-`python -m adaptation.prepare_validation`. Configure
-`validation_enabled: true` and `validation_data_path:
-"data/validation/validation.csv"` in `AdaptationConfig`. Load
+`python -m adaptation.prepare_validation`. Load
 `data/validation/baseline_validation_safe.joblib` as the initial M3 model: the
 old M1 grouped model was trained on the entire grouped training partition and
 therefore is not a clean incumbent for the inner validation rows.
