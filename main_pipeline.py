@@ -64,6 +64,7 @@ class Config:
     split_indices: str = "evaluation/split_indices.csv"   # M1's split file (row_index, baseline_split, grouped_split)
     split_variant: str = "grouped"   # grouped | baseline
     allow_leaky_stream: bool = False # NOT for the presentation: stream may include training rows
+    periodic_seed: bool = False      # give periodic the same 522 seed rows as adaptive
 
 def resolve_config(cfg):
     """Fill window_size from config.yaml (stream.window_size) unless it was set explicitly."""
@@ -196,6 +197,13 @@ def replay_seed_rows(X, y, cfg, n=500):
         raise ValueError("No rows left outside the stream to seed replay.")
     return X.iloc[pick], y.iloc[pick]
 
+def development_seed_frame(columns, path="data/replay/development_seed.json"):
+    """M3's 522 development rows (label 1 = phishing), for --periodic-seed."""
+    rows = json.loads(Path(path).read_text(encoding="utf-8"))
+    X = pd.DataFrame([r["features"] for r in rows], columns=rows[0]["feature_columns"])
+    return X[columns].astype(float), pd.Series([int(r["label"]) for r in rows])
+
+
 # ------------------------------------------------------------ label policy
 def reveal_labels(y, p_phish, cfg):
     """Simulates an analyst verifying the most uncertain samples of a drifted window.
@@ -240,7 +248,7 @@ def run_strategy(name, windows, base_model, cfg, detector, adapt, retrain, out_d
         if cfg.log_predictions != "none":
             n = len(y) if cfg.log_predictions == "all" else min(200, len(y))
             conf = np.where(pred, p, 1 - p)
-            log.predictions(wid, win["id"] * 10**6 + np.arange(n), y.to_numpy()[:n],
+            log.predictions(wid, X.index[:n], y.to_numpy()[:n],
                             pred[:n].astype(int), conf[:n], version)
 
         if name == "adaptive" and wid == 1:
@@ -266,26 +274,37 @@ def run_strategy(name, windows, base_model, cfg, detector, adapt, retrain, out_d
                     update_seconds += out["adaptation_seconds"]
                     if cfg.models_dir:
                         publish_model(model, version, cfg.models_dir)
-                    log.adaptation(wid, out["updated"], out["samples_used"], version,
+                log.adaptation(wid, out["updated"], out["samples_used"], version,
                                out["adaptation_seconds"], out["status"], out["reason"])
         elif name == "periodic":
             hist.append((X, y))
             if wid % cfg.retrain_every == 0 and wid < len(windows):
                 use = hist[-cfg.retrain_lookback:]
                 Xtr, ytr = pd.concat([h[0] for h in use]), pd.concat([h[1] for h in use])
+                new_labels = len(ytr)
+                if cfg.periodic_seed:
+                    sX, sy = development_seed_frame(list(Xtr.columns))
+                    Xtr, ytr = pd.concat([Xtr, sX]), pd.concat([ytr, sy])
                 t0 = time.perf_counter()
                 model = retrain(Xtr, ytr)
                 dt = time.perf_counter() - t0
                 counter += 1
                 version = f"v{counter}"
                 updates += 1
-                labels_used += len(ytr)
+                labels_used += new_labels
                 update_seconds += dt
-                log.adaptation(wid, True, len(ytr), version, dt)
+                log.adaptation(wid, True, new_labels, version, dt)
 
     onset = cfg.drift_start
+    counts = {k: sum(r[k] for r in rows) for k in ("tp", "fp", "fn", "tn")}
+    tp, fp, fn, tn = (counts[k] for k in ("tp", "fp", "fn", "tn"))
+    f1_phish = 2 * tp / max(2 * tp + fp + fn, 1)
+    f1_legit = 2 * tn / max(2 * tn + fn + fp, 1)
+    total = max(tp + fp + fn + tn, 1)
     summary = {
-        "strategy": name, **mt.overall(rows),
+        "strategy": name, **mt.overall(rows), **counts,
+        "fpr": fp / max(fp + tn, 1),
+        "weighted_f1": (f1_phish * (tp + fn) + f1_legit * (tn + fp)) / total,
         "updates": updates, "labels_used": labels_used,
         "update_seconds": round(update_seconds, 3),
         "run_seconds": round(time.perf_counter() - t_run, 3),
@@ -306,11 +325,12 @@ def run_strategy(name, windows, base_model, cfg, detector, adapt, retrain, out_d
 def write_comparison(summaries, out_dir):
     cols = ["strategy", "accuracy", "precision", "recall", "f1", "macro_f1", "updates",
             "labels_used", "update_seconds", "detection_delay", "false_alarms", "recovery",
-            "macro_f1_before_drift", "macro_f1_after_drift"]
+            "macro_f1_before_drift", "macro_f1_after_drift",
+            "weighted_f1", "fpr", "tp", "fp", "fn", "tn"]
     df = pd.DataFrame(summaries)[cols]
     df.to_csv(Path(out_dir) / "comparison.csv", index=False)
 
-    int_cols = {"updates", "labels_used", "detection_delay", "false_alarms"}
+    int_cols = {"updates", "labels_used", "detection_delay", "false_alarms", "tp", "fp", "fn", "tn"}
 
     def fmt(v, c):
         if v is None or (isinstance(v, float) and np.isnan(v)):
@@ -335,7 +355,7 @@ def run_all(cfg, X, y, base_model, strategies):
     windows, shift_cols = build_stream(X, y, cfg)
     detector, adapt = ad.load_detector(cfg.detector), ad.load_adaptation(cfg.adaptation)
     retrain = make_retrainer(base_model)
-    if cfg.models_dir:
+    if cfg.models_dir and "adaptive" in strategies:
         reset_active(cfg.models_dir)
     print(f"Stream: {cfg.n_windows} windows x {cfg.window_size}, drift from window "
           f"{cfg.drift_start} ({cfg.drift_kind}, severity {cfg.severity}) on {shift_cols}")
@@ -346,7 +366,9 @@ def run_all(cfg, X, y, base_model, strategies):
         print(f"Running {s} ...")
         if s == "adaptive" and hasattr(adapt, "seed"):
             seed_X, seed_y = replay_seed_rows(X, y, cfg)
-            adapt.seed(seed_X, seed_y) # labelled pre-drift data for replay
+            # The M3 adapter ignores these rows and loads data/replay/development_seed.json.
+            # Only the fallback stand-in updater uses them.
+            adapt.seed(seed_X, seed_y)
         summaries.append(run_strategy(s, windows, base_model, cfg, detector, adapt, retrain,
                                       Path(cfg.out_dir) / s))
     table = write_comparison(summaries, cfg.out_dir)
@@ -370,6 +392,8 @@ def parse_args(argv=None):
         ap.add_argument("--" + f.replace("_", "-"), type=int, default=getattr(d, f))
     for f in ("severity", "label_budget"):
         ap.add_argument("--" + f.replace("_", "-"), type=float, default=getattr(d, f))
+    ap.add_argument("--periodic-seed", action="store_true", dest="periodic_seed",
+                    help="also train the periodic strategy on the replay seed rows")
     ap.add_argument("--allow-leaky-stream", action="store_true", dest="allow_leaky_stream",
                     help="do NOT restrict the stream to held-out rows (not for the presentation)")
     return ap.parse_args(argv)
@@ -387,6 +411,8 @@ def main(argv=None):
         from experiments.demo_data import FEATURES, make_demo
         df = make_demo(seed=cfg.seed)
         cfg.phishing_label = 1
+        if cfg.out_dir == Config().out_dir:
+            cfg.out_dir = "evaluation/results_demo"
         train, stream = df.iloc[:10000], df.iloc[10000:]
         base = xgb.XGBClassifier(n_estimators=60, max_depth=4, learning_rate=0.2, random_state=cfg.seed)
         base.fit(train[FEATURES], train["label"])

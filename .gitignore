@@ -39,5 +39,6 @@ models/adaptation/
 data/replay/replay_buffer.json
 
 evaluation/seed_runs/
+evaluation/results_*/
 
 phase3_*results.json

@@ -40,7 +40,7 @@ def load_model(path):
         return joblib.load(p)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(
-            f"Could not load {p}. On Windows, run `pip install xgboost==2.1.4`, "
+            f"Could not load {p}. On Windows, run `pip install -r requirements.txt`, "
             "or ask Member 1 for a .json copy of the model."
         ) from exc
 
