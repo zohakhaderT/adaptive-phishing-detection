@@ -16,7 +16,7 @@ import xgboost as xgb
 from fastapi.testclient import TestClient
 
 import features.feature_extractor as fe
-from backend import model_registry, services, stubs
+from backend import model_registry, schemas, services, stubs
 from backend.app import app
 
 client = TestClient(app, raise_server_exceptions=False)
@@ -170,7 +170,8 @@ def test_predict_batch():
 def test_status_and_alias():
     d = client.get("/status").json()
     for k in ("modelStatus", "driftStatus", "accuracy", "phishingRecall", "macroF1",
-              "urlsAnalyzed", "lastAdaptation", "modelVersion", "backendConnected"):
+              "urlsAnalyzed", "lastAdaptation", "modelVersion", "servedVersion",
+              "lastPipelineVersion", "versionMismatch", "backendConnected"):
         assert k in d
     assert client.get("/model-status").json().keys() == d.keys()
 
@@ -274,6 +275,9 @@ def test_status_without_logs_reports_no_data_and_not_active(tmp_path: Path, monk
     assert status["phishingRecall"] == 0.0
     assert status["macroF1"] == 0.0
     assert status["lastAdaptation"] == "Never"
+    assert status["servedVersion"] == "unavailable"
+    assert status["lastPipelineVersion"] is None
+    assert status["versionMismatch"] is False
     assert status["driftStatus"] == "STABLE"
 
     drift = client.get("/drift/status").json()
@@ -330,8 +334,11 @@ def test_status_with_real_logs_reports_pipeline_logs(tmp_path: Path, monkeypatch
     assert status["macroF1"] == 0.90
     assert status["driftStatus"] == "DRIFT DETECTED"
     assert status["lastAdaptation"] == "Window 2 (v2)"
-    # modelVersion must come from ModelRegistry, never from model_versions.csv
+    # modelVersion/servedVersion must come from ModelRegistry, never from model_versions.csv
     assert status["modelVersion"] == "base"
+    assert status["servedVersion"] == "base"
+    assert status["lastPipelineVersion"] == "v2"
+    assert status["versionMismatch"] is True
 
     drift = client.get("/drift/status").json()
     assert drift["dataSource"] == "pipeline_logs"
@@ -448,6 +455,24 @@ def test_bad_active_json_keeps_previous_model(_isolated_backend_env, monkeypatch
     assert client.post("/predict", json={"url": GOOD}).json()["modelVersion"] == "base"
 
 
+def test_bad_active_json_on_startup_fails_closed_with_503(_isolated_backend_env):
+    models_dir: Path = _isolated_backend_env["models_dir"]
+    (models_dir / "active.json").write_text("{broken json", encoding="utf-8")
+
+    info = model_registry.registry.load()
+    assert info["loaded"] is False
+    assert info["version"] is None
+    assert info["error"] is not None
+
+    api_info = client.get("/model/info").json()
+    assert api_info["loaded"] is False
+    assert api_info["error"] is not None
+
+    resp = client.post("/predict", json={"url": GOOD})
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "Model not available"}
+
+
 def test_features_are_the_16_real_values():
     r = client.post("/predict", json={"url": GOOD})
     assert r.status_code == 200
@@ -482,3 +507,79 @@ def test_logging_truncates_url_and_strips_query(caplog: pytest.LogCaptureFixture
     assert r.status_code == 200
     assert "super_secret_query_value" not in caplog.text
     assert any("Predicting URL:" in rec.message for rec in caplog.records)
+
+
+def test_status_version_mismatch_clears_after_manifest_reload(
+    _isolated_backend_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    results_dir = tmp_path / "eval_results"
+    results_dir.mkdir()
+    (results_dir / "adaptation_events.csv").write_text(
+        "window_id,updated,samples_used,model_version\n2,true,50,v2\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(services, "RESULTS_DIR", results_dir)
+
+    before = client.get("/status").json()
+    assert before["modelVersion"] == "base"
+    assert before["servedVersion"] == "base"
+    assert before["lastPipelineVersion"] == "v2"
+    assert before["versionMismatch"] is True
+
+    models_dir: Path = _isolated_backend_env["models_dir"]
+    adapted_dir = models_dir / "adapted"
+    adapted_dir.mkdir()
+    joblib.dump(_train_tiny_xgb(list(fe.FEATURE_COLUMNS)), adapted_dir / "model_v2.joblib")
+    (models_dir / "active.json").write_text(
+        json.dumps(
+            {
+                "version": "v2",
+                "path": "adapted/model_v2.joblib",
+                "format": "joblib",
+                "updated_at": "2026-12-06T12:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("BACKEND_ADMIN_TOKEN", "tok")
+    reloaded = client.post("/model/reload", headers={"X-Admin-Token": "tok"})
+    assert reloaded.status_code == 200
+    assert reloaded.json()["version"] == "v2"
+
+    after = client.get("/status").json()
+    assert after["modelVersion"] == "v2"
+    assert after["servedVersion"] == "v2"
+    assert after["lastPipelineVersion"] == "v2"
+    assert after["versionMismatch"] is False
+
+
+def test_real_m1_model_and_extractor_prediction_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    real_model = model_registry.ROOT / "models" / "xgboost_grouped.json"
+    real_extractor = model_registry.ROOT / "features" / "feature_extractor.py"
+    if not real_model.exists() or real_model.stat().st_size == 0:
+        pytest.skip("M1 artifact models/xgboost_grouped.json is absent on this branch; run after merging M1")
+    if not real_extractor.exists() or real_extractor.stat().st_size == 0:
+        pytest.skip("M1 features/feature_extractor.py is absent on this branch; run after merging M1")
+
+    empty_models_dir = tmp_path / "no_active_manifest"
+    empty_models_dir.mkdir()
+    monkeypatch.setattr(model_registry, "MODELS_DIR", empty_models_dir)
+    monkeypatch.setenv("MODEL_PATH", str(real_model))
+
+    info = model_registry.registry.load()
+    assert info["loaded"] is True
+    assert info["version"] == "base"
+    assert info["source"] == "base"
+    assert info["featureCount"] == 16
+
+    r = client.post("/predict", json={"url": GOOD})
+    assert r.status_code == 200
+    parsed = schemas.URLScanResult.model_validate(r.json())
+    assert parsed.modelVersion == "base"
+    assert parsed.modelLoaded is True
+    assert len(parsed.features) == 16
+    assert parsed.explanationSource == "global_feature_importance"
+    assert 0.0 <= parsed.phishingProbability <= 1.0

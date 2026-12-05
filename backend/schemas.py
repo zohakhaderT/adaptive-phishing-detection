@@ -51,6 +51,9 @@ class SystemStatus(BaseModel):
     urlsAnalyzed: int
     lastAdaptation: str
     modelVersion: str
+    servedVersion: str
+    lastPipelineVersion: Optional[str] = None
+    versionMismatch: bool = False
     backendConnected: bool
     dataSource: DataSource
 

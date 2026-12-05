@@ -47,6 +47,15 @@ export const ModelUnavailableBanner = () => (
   </div>
 );
 
+export const VersionMismatchBanner = ({ servedVersion, lastPipelineVersion }: { servedVersion: string; lastPipelineVersion: string | null }) => (
+  <div role="alert" className="mb-4 flex items-center gap-2 rounded border border-drift/40 bg-panel px-3 py-2 text-xs text-drift">
+    <AlertTriangle size={14} aria-hidden />
+    <span>
+      <strong>Version mismatch:</strong> Pipeline logs record adapted model <code>{lastPipelineVersion ?? "?"}</code>, while the API is currently serving <code>{servedVersion}</code>. Update or reload <code>models/active.json</code> to serve the adapted model.
+    </span>
+  </div>
+);
+
 export const Loading = ({ label = "Loading…" }: { label?: string }) => <div role="status" className="h-24 animate-pulse rounded-md border border-line bg-panel p-4 text-sm text-muted">{label}</div>;
 export const ErrorState = ({ message }: { message: string }) => <div role="alert" className="rounded-md border border-threat/40 p-4 text-sm text-threat">{message}</div>;
 export const EmptyState = ({ title, body }: { title: string; body: string }) => (

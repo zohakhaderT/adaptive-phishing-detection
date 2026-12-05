@@ -3,7 +3,7 @@
 Run from the **repo root**:
 
 ```bash
-pip install -r backend/requirements.txt
+pip install -r backend/requirements.txt   # delegates to the pinned root requirements.txt
 uvicorn backend.app:app --reload --port 8000
 python -m pytest -q backend
 ```
@@ -20,7 +20,7 @@ Interactive docs: http://localhost:8000/docs
 | POST | `/model/reload` | Reloads `models/active.json` or base model; requires `X-Admin-Token` matching `BACKEND_ADMIN_TOKEN` (`503` if unset, `401` if wrong) |
 | POST | `/predict` | Extracts the 16 M1 features (`features.feature_extractor.extract_features`) and scores via `ModelRegistry`. Returns `503` if model is not loaded. Never uses stubs. |
 | POST | `/predict-batch` | Same as `/predict`, up to 100 URLs |
-| GET | `/status` (alias `/model-status`) | `ModelRegistry` state + `evaluation/results/*` (`dataSource`: `"pipeline_logs"`, `"sample"`, or `"none"`) |
+| GET | `/status` (alias `/model-status`) | `ModelRegistry` state (`modelVersion`, `servedVersion`) + `evaluation/results/*` (`lastPipelineVersion`, `versionMismatch`, `dataSource`: `"pipeline_logs"`, `"sample"`, or `"none"`) |
 | GET | `/drift/status` (alias `/drift-status`) | `evaluation/results/drift_events.csv` (or empty `"STABLE"` / `"No pipeline run yet"` state when absent) |
 | GET | `/drift/history` | `evaluation/results/drift_events.csv` + `adaptation_events.csv` (or `[]` when absent) |
 | GET | `/drift/distributions` | `evaluation/results/distributions.json` (or `[]` when absent) |
@@ -44,10 +44,12 @@ After a successful adaptation, M5's pipeline writes `models/active.json` **atomi
 }
 ```
 
-- M4 only **reads** `models/active.json` (on startup, on `POST /model/reload`, and automatically when `active.json` mtime changes, checked at most once per second on `/predict`).
+- M4 only **reads** `models/active.json` (on startup, on `POST /model/reload`, and automatically when `active.json` mtime changes, checked at most once per second).
 - `format` must be `"joblib"` (loaded via `joblib.load`) or `"json"` (loaded via `xgb.XGBClassifier().load_model`).
 - Loaded models are validated to have `feature_names_in_ == features.feature_extractor.FEATURE_COLUMNS` (exact names and order) and `1 in classes_` (`0 = legitimate`, `1 = phishing`).
-- If `active.json` is invalid or fails validation during a reload, `ModelRegistry` keeps the previously loaded model serving and records the short error in `GET /model/info`.
+- **Broken `active.json` behavior**:
+  - **Running server** (`POST /model/reload` or mtime auto-reload): `ModelRegistry` keeps serving the previously loaded valid model and records the short error in `GET /model/info` (`error` field).
+  - **Startup / restart**: `ModelRegistry` fails closed rather than silently downgrading to the base model (`loaded: false`, error recorded in `GET /model/info`), and `/predict` returns `HTTP 503` until `active.json` is fixed or removed.
 - **Security notice**: `.joblib` files are Python pickles. `ModelRegistry` rejects absolute paths, `..` traversal, and any path resolving outside `<repo>/models/`. Only trusted artifacts written by the pipeline should be placed in `models/`.
 
 ## Examples (`curl`)

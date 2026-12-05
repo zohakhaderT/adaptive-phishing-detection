@@ -315,6 +315,7 @@ class ModelRegistry:
 
     def info(self) -> dict:
         """Return metadata about the currently loaded model."""
+        self.maybe_reload_if_changed()
         with self._lock:
             return self._snapshot_to_info(self._snapshot)
 

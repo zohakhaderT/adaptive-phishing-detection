@@ -311,6 +311,13 @@ def system_status() -> dict:
         if updated
         else "Never"
     )
+    served_version = model_info["version"] or "unavailable"
+    last_pipeline_version = (
+        (updated[-1].get("model_version") or "").strip() or None if updated else None
+    )
+    version_mismatch = (
+        last_pipeline_version is not None and served_version != last_pipeline_version
+    )
     drift_info = _drift_status_from_dir(base_dir, data_source)
     return {
         "modelStatus": "ACTIVE" if model_loaded else "UNAVAILABLE",
@@ -321,7 +328,10 @@ def system_status() -> dict:
         "macroF1": _num(metrics.get("macroF1")) if isinstance(metrics, dict) else 0.0,
         "urlsAnalyzed": _urls_analyzed,
         "lastAdaptation": last,
-        "modelVersion": model_info["version"] or "unavailable",
+        "modelVersion": served_version,
+        "servedVersion": served_version,
+        "lastPipelineVersion": last_pipeline_version,
+        "versionMismatch": version_mismatch,
         "backendConnected": True,
         "dataSource": data_source,
     }
