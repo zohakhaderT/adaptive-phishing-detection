@@ -42,6 +42,8 @@ drift:
     - uses_https
     - has_suspicious_keyword
 
+# Used by M3's standalone scripts only. main_pipeline.py builds its own settings
+# in integration/m3_adapter.py and does not read this block.
 adaptation:
   enabled: true
 
