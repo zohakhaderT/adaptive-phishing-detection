@@ -308,6 +308,23 @@ class AdaptationPipeline:
         else:
             eval_list = [False] * n_rows
 
+        # Provenance metadata may be supplied once for the whole window or per row.
+        label_source_value = window_data.get("label_source")
+        if isinstance(label_source_value, (list, tuple)):
+            label_source_list = list(label_source_value)
+            if len(label_source_list) != n_rows:
+                raise ValueError("Number of label_source values must match number of incoming samples.")
+        else:
+            label_source_list = [label_source_value] * n_rows
+
+        verification_method_value = window_data.get("verification_method")
+        if isinstance(verification_method_value, (list, tuple)):
+            verification_method_list = list(verification_method_value)
+            if len(verification_method_list) != n_rows:
+                raise ValueError("Number of verification_method values must match number of incoming samples.")
+        else:
+            verification_method_list = [verification_method_value] * n_rows
+
         verified_records: List[Dict[str, Any]] = []
         unlabeled_records: List[Dict[str, Any]] = []
 
@@ -334,7 +351,9 @@ class AdaptationPipeline:
                 rec["label"] = validate_label(raw_label)
                 rec["verified"] = True
                 rec["is_pseudo_label"] = False
-                rec["label_source"] = "verified"
+                rec["label_source"] = label_source_list[idx] or "verified"
+                if verification_method_list[idx] is not None:
+                    rec["verification_method"] = verification_method_list[idx]
                 rec["sample_type"] = "incoming_verified"
                 verified_records.append(rec)
 
