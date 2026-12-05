@@ -1,0 +1,13 @@
+window_id,drift,score,timestamp,f1,affected_features
+1,false,0.0,2026-12-05T09:33:33+00:00,1.0,
+2,false,0.0625,2026-12-05T09:33:33+00:00,0.9957,query_length
+3,false,0.0625,2026-12-05T09:33:33+00:00,1.0,query_length
+4,false,0.125,2026-12-05T09:33:33+00:00,0.9958,query_length|num_hyphens
+5,true,0.4375,2026-12-05T09:33:33+00:00,0.2795,url_length|hostname_length|path_length|query_length|num_digits|num_hyphens|num_subdomains
+6,false,0.0625,2026-12-05T09:33:34+00:00,0.9596,query_length
+7,false,0.125,2026-12-05T09:33:34+00:00,0.9671,query_length|num_query_parameters
+8,false,0.1875,2026-12-05T09:33:34+00:00,0.9501,query_length|num_underscores|num_query_parameters
+9,false,0.0625,2026-12-05T09:33:34+00:00,0.966,query_length
+10,false,0.0625,2026-12-05T09:33:34+00:00,0.9454,query_length
+11,false,0.0625,2026-12-05T09:33:34+00:00,0.9469,query_length
+12,false,0.125,2026-12-05T09:33:34+00:00,0.9584,query_length|num_query_parameters

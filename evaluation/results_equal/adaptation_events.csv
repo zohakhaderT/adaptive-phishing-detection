@@ -1,0 +1,2 @@
+window_id,updated,samples_used,model_version,adaptation_seconds,status,reason
+5,true,25,v2,0.1255,performed,Model updated successfully.

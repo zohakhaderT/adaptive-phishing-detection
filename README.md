@@ -79,7 +79,7 @@ Dashboard, URL Scanner and Drift Monitoring are connected to the API. The other 
 ## Experiment
 
 - **Data:** PhiUSIIL, 235,795 URLs reduced to 16 features. The stream uses only rows from the grouped test split (56,099 rows).
-- **Stream:** 12 windows of 500 URLs. Drift starts at window 5 and scales six features (URL, hostname and path length; number of digits, hyphens and subdomains) with severity 0.8.
+- **Stream:** 12 windows of 500 URLs. From window 5, a random positive offset is added to six features (URL, hostname and path length; number of digits, hyphens and subdomains) and the result is rounded. With severity 0.8 the offset averages about 0.8 times the feature mean plus one standard deviation. This is not simple multiplication.
 - **Static:** never updated.
 - **Periodic:** retrained every 4 windows on the labelled URLs of the last 3 windows.
 - **Adaptive:** updated only when drift is detected. A simulated analyst reveals the true labels of the 25 most uncertain URLs in that window. Replay memory is also seeded with 522 labelled rows (261 per class) from M3's development partition, which is separate from the stream.
@@ -99,7 +99,9 @@ Mean ± standard deviation over 5 seeds (0 to 4).
 
 - Under sudden drift, adaptive scored higher than periodic in all 5 seeds.
 - Under gradual drift, adaptive averaged slightly below periodic and varied much more between seeds (0.79 to 0.96).
-- "Stream labels used" does not include the replay seed rows.
+- "Stream labels used" does not include the 522 replay seed rows, which only the adaptive strategy gets by default (`--periodic-seed` gives them to periodic too).
+- Each adaptive update fits a new model from scratch on the new labels plus up to 500 replay rows. It does not keep the base model's training data.
+- Replay memory is deleted and reseeded at the start of every run.
 
 ### Reproduce
 
@@ -126,14 +128,15 @@ Reproduce with `python evaluation/ablation_path_features.py`.
 
 ### The experiment is a simulation
 
-- Drift is created by scaling feature values. It is not taken from real phishing campaigns.
+- Drift is created by adding random offsets to feature values. It is not taken from real phishing campaigns.
+- This is a prequential (test-then-train) simulation of feature (covariate) drift. The detector compares input distributions only; it does not detect concept drift, and a change in the class mix alone can trigger it.
 - Analyst labels are the dataset's own labels, assumed correct and available immediately. No person verified them.
 - Five seeds on one dataset is a small sample.
 - The stream comes from the grouped test split. Each window is scored before any of its labels are used for adaptation, but after that, those labels do enter replay. The stream is therefore not an untouched final test set.
 
 ### Adaptation
 
-- Results use `analyst_verified` mode. Label-free (`pseudo`) mode is not recommended: an earlier audit found its training labels were often wrong under drift.
+- Results use `analyst_verified` mode. Label-free (`pseudo`) mode is not recommended: its training labels come from the model's own predictions, which are unreliable under drift.
 - M3's candidate validation gate was not used for these results. In trials it rejected every update, because it requires an improvement on a validation set that contains no drift.
 
 ### Data and evaluation
