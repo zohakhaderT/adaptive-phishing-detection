@@ -1494,3 +1494,81 @@ def test_pipeline_preserves_injected_empty_replay_buffer():
 
     assert adapter.replay_buffer is replay
     assert len(adapter.replay_buffer) == 0
+
+
+def test_verified_record_preserves_window_label_provenance():
+    """Verified incoming records retain supplied provenance and verification method."""
+    adapter = AdaptationPipeline(config=AdaptationConfig(validation_enabled=False))
+    urls = [
+        "https://docs.python.org/3/library/",
+        "https://www.wikipedia.org/wiki/Computer_science",
+    ]
+
+    verified, unlabeled = adapter._prepare_incoming_records(
+        {
+            "window_id": "provenance-scalar",
+            "urls": urls,
+            "labels": [0, 1],
+            "label_source": "analyst_review",
+            "verification_method": "manual_review",
+        },
+        FEATURE_COLUMNS,
+    )
+
+    assert unlabeled == []
+    assert [record["label_source"] for record in verified] == [
+        "analyst_review",
+        "analyst_review",
+    ]
+    assert [record["verification_method"] for record in verified] == [
+        "manual_review",
+        "manual_review",
+    ]
+    assert all(record["verified"] is True for record in verified)
+    assert all(record["is_pseudo_label"] is False for record in verified)
+
+
+def test_verified_record_accepts_per_row_provenance():
+    """Per-row provenance metadata remains aligned with its corresponding label."""
+    adapter = AdaptationPipeline(config=AdaptationConfig(validation_enabled=False))
+    verified, unlabeled = adapter._prepare_incoming_records(
+        {
+            "window_id": "provenance-per-row",
+            "urls": [
+                "https://docs.python.org/3/library/",
+                "https://www.wikipedia.org/wiki/Computer_science",
+            ],
+            "labels": [0, 1],
+            "label_source": ["trusted_feed", "analyst_review"],
+            "verification_method": ["feed_validation", "manual_review"],
+        },
+        FEATURE_COLUMNS,
+    )
+
+    assert unlabeled == []
+    assert [record["label_source"] for record in verified] == [
+        "trusted_feed",
+        "analyst_review",
+    ]
+    assert [record["verification_method"] for record in verified] == [
+        "feed_validation",
+        "manual_review",
+    ]
+
+
+def test_verified_record_rejects_mismatched_provenance_lengths():
+    """Per-row provenance arrays must match the number of incoming samples."""
+    adapter = AdaptationPipeline(config=AdaptationConfig(validation_enabled=False))
+    with pytest.raises(ValueError, match="label_source values"):
+        adapter._prepare_incoming_records(
+            {
+                "window_id": "provenance-length-mismatch",
+                "urls": [
+                    "https://docs.python.org/3/library/",
+                    "https://www.wikipedia.org/wiki/Computer_science",
+                ],
+                "labels": [0, 1],
+                "label_source": ["analyst_review"],
+            },
+            FEATURE_COLUMNS,
+        )
