@@ -74,7 +74,7 @@ npm install
 npm run dev                     # http://localhost:3000
 ```
 
-Dashboard, URL Scanner and Drift Monitoring are connected to the API. The other pages are placeholders.
+The web app has three pages connected to the API: Dashboard, URL Scanner and Drift Monitoring.
 
 ## Experiment
 
@@ -137,7 +137,9 @@ Reproduce with `python evaluation/ablation_path_features.py`.
 ### Adaptation
 
 - Results use `analyst_verified` mode. Label-free (`pseudo`) mode is not recommended: its training labels come from the model's own predictions, which are unreliable under drift.
-- M3's candidate validation gate was not used for these results. In trials it rejected every update, because it requires an improvement on a validation set that contains no drift.
+- M3's validation gate is off by default and was not used for the results table above. With `M3_VALIDATE=1` and `--model data/validation/baseline_validation_safe.joblib`, adaptive macro F1 averaged 0.926 (sudden) and 0.908 (gradual) over seeds 0 to 4, and some gradual updates were rejected. Its validation set uses the same shift function as the stream, so this is optimistic about unknown drift.
+- On the clean (undrifted) grouped test split, the model published by `python main_pipeline.py --models-dir models` (seed 42) scored macro F1 0.9939 against 0.9960 for the base model; phishing recall fell from 0.9915 to 0.9852 (`python evaluation/clean_data_check.py`).
+- Giving periodic retraining the same 522 seed rows (`--periodic-seed`) barely changed it at seed 42: macro F1 0.7978 against 0.7971.
 
 ### Data and evaluation
 
