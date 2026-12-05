@@ -351,7 +351,7 @@ class AdaptationPipeline:
                 rec["label"] = validate_label(raw_label)
                 rec["verified"] = True
                 rec["is_pseudo_label"] = False
-                rec["label_source"] = label_source_list[idx] or "verified"
+                rec["label_source"] = label_source_list[idx] or "unspecified"
                 if verification_method_list[idx] is not None:
                     rec["verification_method"] = verification_method_list[idx]
                 rec["sample_type"] = "incoming_verified"
