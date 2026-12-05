@@ -170,3 +170,11 @@ Tell the team if you do, because the validation and replay files in `data/` woul
 - `models.predict.predict_url(url)` returns `{"prediction": ..., "confidence": ...}`
 - `models.predict.predict_label(urls_or_features, threshold=0.5)` returns `1` for phishing
 - `models.predict.predict_proba_phishing(urls_or_features)` returns the phishing probability
+
+## Dataset credit
+
+This project uses the PhiUSIIL Phishing URL (Website) dataset by Arvind Prasad and Shalini Chandra, from the UCI Machine Learning Repository, licensed under CC BY 4.0. Features were extracted from its URLs.
+
+- Source: https://archive.ics.uci.edu/dataset/967/phiusiil+phishing+url+dataset
+- DOI: https://doi.org/10.1016/j.cose.2023.103545
+- License: https://creativecommons.org/licenses/by/4.0/
