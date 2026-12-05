@@ -14,6 +14,8 @@ __pycache__/
 .env
 
 # Data files
+data/external/
+models/candidate/
 data/raw/*
 data/processed/*
 data/streams/*
