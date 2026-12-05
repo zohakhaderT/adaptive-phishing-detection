@@ -19,3 +19,4 @@
 ## Say
 - Drift and analyst labels are simulated.
 - Do not open any URL from the dataset.
+- On an independent dataset the model flagged 94% of legitimate URLs. It is a research prototype, not a usable detector.

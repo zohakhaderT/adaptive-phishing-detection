@@ -116,6 +116,7 @@ python evaluation/summarise_seeds.py
 ## Limitations
 
 ### The base model learned a dataset shortcut
+**External test (URL-Phish, 114,634 URLs after removing URLs already in PhiUSIIL):** the base model flagged 94.0% of legitimate URLs as phishing (phishing recall 98.6%, macro F1 0.187). Every legitimate `http://` URL was flagged. A candidate model trained with extra legitimate URLs still flagged 91.6% and is not used. See `evaluation/M1_REVIEWER_INVESTIGATION.md`.
 
 **Do not quote the 99.6% grouped accuracy as real-world performance.**
 
@@ -177,6 +178,13 @@ Tell the team if you do, because the validation and replay files in `data/` woul
 - `models.predict.predict_proba_phishing(urls_or_features)` returns the phishing probability
 
 ## Dataset credit
+
+Additional data in `data/external/`, both CC BY 4.0. Only URLs and labels were extracted.
+
+- LegitPhish (Potpelwar, Kulkarni, Waghmare), legitimate URLs used for augmentation: https://doi.org/10.17632/hx4m73v2sf.2
+- URL-Phish (Tran Cong Hung and others), external test, two rows removed: https://doi.org/10.17632/65z9twcx3r.2
+
+`test_urls.csv` contains real phishing URLs. Do not open them.
 
 This project uses the PhiUSIIL Phishing URL (Website) dataset by Arvind Prasad and Shalini Chandra, from the UCI Machine Learning Repository, licensed under CC BY 4.0. Features were extracted from its URLs.
 
