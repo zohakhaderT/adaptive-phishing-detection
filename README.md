@@ -13,16 +13,22 @@ pip install -r requirements.txt
 
 ## Rebuilding Data and Models
 
-Place the raw PhiUSIIL CSV at `data/raw/PhiUSIIL_Phishing_URL_Dataset.csv` (or `data/raw/urls.csv`), then run:
+Obtain the raw PhiUSIIL CSV (UCI Machine Learning Repository, "PhiUSIIL Phishing URL Dataset", `PhiUSIIL_Phishing_URL_Dataset.csv`) and place it at `data/raw/PhiUSIIL_Phishing_URL_Dataset.csv` (or `data/raw/urls.csv`). It is not committed. The copy used for the committed artifacts has:
+
+- size 56,854,345 bytes, 235,795 rows (134,850 raw label 1 = legitimate, 100,945 raw label 0 = phishing)
+- SHA-256 `a236549cd369cd80bd478ff8e1779cbf44c58d5c3f79f7a51a1adbed7d06d1c6`
+
+Check yours with `sha256sum data/raw/PhiUSIIL_Phishing_URL_Dataset.csv` before rebuilding. Then run:
 
 ```bash
 python -m features.build_features
 python -m models.train
 ```
 
-- `python -m features.build_features` extracts the 16 `FEATURE_COLUMNS` plus `label` (and `url` if present) into `data/processed/features.csv`.
+- `python -m features.build_features` extracts the 16 `FEATURE_COLUMNS` plus `label` and the original `url` into `data/processed/features.csv`.
 - `python -m models.train` trains both `models/xgboost_baseline.json` (stratified 80/20 split) and `models/xgboost_grouped.json` (grouped 80/20 split by identical feature vectors) with `random_state=42`, and writes `evaluation/split_indices.csv` (`row_index,baseline_split,grouped_split`). It also saves matching `.joblib` estimator artifacts for adaptation workflows.
-- Training is deterministic (`n_jobs=1`): with the pinned `requirements.txt`, rerunning `python -m models.train` reproduces the committed `.json` models byte-for-byte. `evaluation/environment_versions.txt` is rewritten by the training script, so it always records the library versions that produced the artifacts.
+- Reproducibility: training uses `random_state=42` and `n_jobs=1`, and `evaluation/environment_versions.txt` records the library versions used. The committed models were built on Python 3.14.0. **Byte-for-byte reproduction of the committed `.json` models is NOT guaranteed.** A rebuild on Linux with Python 3.13.18 and the pinned libraries gave probabilities differing by up to 0.21 from the committed models, and no second-machine reproduction has been done. Treat the committed model files as the reference artifacts and do not retrain unless you intend to replace them (and tell M2-M5 if you do).
+- `data/processed/features.csv` has the 16 features, `label` (raw convention) and `url`. The `url` column is not a model input; `models.train` selects `FEATURE_COLUMNS` only. `evaluation/split_indices.csv` row `i` refers to row `i` of this file.
 - The raw label column is validated to contain both values `{0, 1}` only before conversion. Features must be numeric and finite.
 
 ## Canonical Inference API (for M3, M4, M5)
@@ -55,7 +61,7 @@ python evaluation/verify_json_prediction_parity.py
 - A **no-model rule** ("legitimate iff HTTPS + has subdomain + no path/query") scores **99.32%** on the same grouped test split, versus 99.62% for the XGBoost model. The model has essentially learned this rule.
 - On 8 hand-picked legitimate probe URLs, the shipped model scores **7 of 8 as phishing**. The only one it gets right is `https://www.google.com`, which looks like a dataset row. `https://google.com` (no `www`) scores 0.9994, and `https://github.com/torvalds/linux` scores 1.0000. (The probes are hand-written, not an evaluation set.)
 - Dropping features does not fix it. Without the path features the model still gets 99.2% and still flags 7/8 probes, because `url_length`, `num_dots` and similar features still encode path and `www`. Dropping eight host- and length-related features gets 94.6% accuracy and 3/8 probes flagged, but the 16-feature schema is shared with M2/M5, and the model has still never seen a legitimate URL with a path, so its behaviour on such URLs is accidental rather than learned.
-- A real fix needs new data: legitimate URLs with paths, queries and no `www` (for example sampled from a popular-domains list with real page URLs), then retraining. That is not available in this repository.
+- A real fix needs new data: legitimate URLs with paths, queries and no `www` (for example sampled from a popular-domains list with real page URLs), then retraining. That is not available in this repository: the supplied raw PhiUSIIL file contains no legitimate URL with a path or query (0 of 134,850), so **this limitation (T1) remains open**. No domain-grouped evaluation on path-bearing legitimate URLs has been run, and the grouped split above is by identical feature vector, not by domain.
 
 **Consequences for integration:** the pipeline, API and drift/adaptation plumbing are valid for testing and demos on PhiUSIIL-style data (`https://www.<domain>` for legitimate, anything else for phishing). Any claim of real-world URL classification quality is not supported by this model.
 

@@ -20,7 +20,7 @@ data/streams/*
 
 # Model files
 *.pkl
-*.joblib
+# models/*.joblib are intentionally committed (adaptation workflows load them)
 
 # Experiment outputs
 evaluation/results/*
