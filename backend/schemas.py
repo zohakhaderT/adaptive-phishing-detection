@@ -18,6 +18,10 @@ def _check_url(v: str) -> str:
     p = urlparse(v)
     if p.scheme not in ("http", "https") or not p.netloc:
         raise ValueError("URL must start with http:// or https:// and include a host")
+    try:
+        p.port  # raises ValueError for an impossible port
+    except ValueError:
+        raise ValueError("URL has an invalid port") from None
     return v
 
 

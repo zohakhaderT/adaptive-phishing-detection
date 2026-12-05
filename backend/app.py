@@ -5,10 +5,14 @@ Docs: http://localhost:8000/docs
 import hmac
 import logging
 import os
+import time
+from collections import defaultdict, deque
 from typing import List, Optional
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 
 from . import services
@@ -35,6 +39,44 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+
+# D15: host check, body size limit, simple rate limit, short validation errors
+MAX_BODY_BYTES = 300_000
+RATE_LIMIT_PER_MINUTE = int(os.environ.get("BACKEND_RATE_LIMIT", "600"))
+_hits: dict = defaultdict(deque)
+
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=os.environ.get(
+        "BACKEND_ALLOWED_HOSTS", "localhost,127.0.0.1,testserver").split(","),
+)
+
+
+@app.middleware("http")
+async def limit_requests(request: Request, call_next):
+    if request.method == "POST" and request.url.path != "/model/reload":
+        length = request.headers.get("content-length")
+        if length is None or not length.isdigit():
+            return JSONResponse(status_code=411, content={"detail": "Content-Length required"})
+        if int(length) > MAX_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"detail": "Request too large"})
+        now = time.monotonic()
+        hits = _hits[request.client.host if request.client else "unknown"]
+        while hits and now - hits[0] > 60:
+            hits.popleft()
+        if len(hits) >= RATE_LIMIT_PER_MINUTE:
+            return JSONResponse(status_code=429, content={"detail": "Too many requests"})
+        hits.append(now)
+    return await call_next(request)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_handler(_request: Request, exc: RequestValidationError):
+    # Do not echo the submitted input back to the caller.
+    detail = [{"loc": list(e.get("loc", [])), "msg": e.get("msg", "Invalid input")}
+              for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 @app.exception_handler(ModelNotLoadedError)

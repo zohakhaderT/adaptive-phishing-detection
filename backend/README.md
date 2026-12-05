@@ -69,6 +69,9 @@ curl -s -X POST http://127.0.0.1:8000/model/reload \
 
 ## Known Limitations & Notes
 
+- **Local demo only:** there is no user authentication or HTTPS. Do not expose the port to a network.
+- **Limits:** 300 KB request body, `BACKEND_RATE_LIMIT` POSTs per minute per client (default 600), hosts limited by `BACKEND_ALLOWED_HOSTS`.
+
 - **Dataset path shortcut (M1)**: In the PhiUSIIL training dataset, legitimate rows are almost exclusively bare root domains without paths. As documented in M1's README, the base model (`xgboost_grouped.json`) often scores real-world legitimate URLs containing paths (e.g. `https://github.com/torvalds/linux`) as `PHISHING`.
 - **Explanations**: `importance` values are the loaded model's global `feature_importances_` (`explanationSource: "global_feature_importance"`), not per-URL SHAP values. Feature `level` badges (`safe` / `warning` / `high`) are display-only UI hints.
 - **Stubs**: `backend/stubs.py` is test-only and is never imported by `services.py` or live endpoints.

@@ -104,7 +104,8 @@ def _num(v, default=0.0) -> float:
 def _sanitize_url_for_log(url: str) -> str:
     """Strip query/fragment and truncate to 80 chars so secrets in URLs are never logged."""
     p = urlparse(url)
-    clean = f"{p.scheme}://{p.netloc}{p.path}" if p.scheme and p.netloc else url.split("?", 1)[0]
+    host = p.netloc.rsplit("@", 1)[-1]  # never log user:password
+    clean = f"{p.scheme}://{host}{p.path}" if p.scheme and p.netloc else url.split("?", 1)[0]
     return clean[:80] + ("..." if len(clean) > 80 else "")
 
 
@@ -256,9 +257,7 @@ def drift_history() -> list:
         return []
     events = []
     adapt = {
-        r.get("window_id"): r
-        for r in _read_csv_from(base_dir, "adaptation_events.csv")
-        if _truthy(r.get("updated"))
+        r.get("window_id"): r for r in _read_csv_from(base_dir, "adaptation_events.csv")
     }
     for r in _read_csv_from(base_dir, "drift_events.csv"):
         wid, score = r.get("window_id", "?"), _num(r.get("score"))
@@ -282,6 +281,8 @@ def drift_history() -> list:
                     "note": (
                         f"Model updated to {a.get('model_version', '?')} "
                         f"using {a.get('samples_used', '?')} samples"
+                    ) if _truthy(a.get("updated")) else (
+                        f"No update: {a.get('reason') or a.get('status') or 'skipped'}"
                     ),
                 }
             )
