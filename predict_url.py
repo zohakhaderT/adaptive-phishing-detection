@@ -8,6 +8,7 @@ Integrations (M3, M4, M5) should import from ``models.predict`` directly.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 from models.predict import predict_url
@@ -20,7 +21,7 @@ __all__ = ["predict_url", "MODEL_FOLDER", "MODEL_PATH"]
 
 
 if __name__ == "__main__":
-    url = input("Enter a URL to check: ").strip()
+    url = (sys.argv[1] if len(sys.argv) > 1 else input("Enter a URL to check: ")).strip()
     if not url:
         print("Please enter a URL.")
     else:
