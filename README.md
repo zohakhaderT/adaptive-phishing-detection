@@ -63,6 +63,24 @@ python evaluation/verify_json_prediction_parity.py
 - Dropping features does not fix it. Without the path features the model still gets 99.2% and still flags 7/8 probes, because `url_length`, `num_dots` and similar features still encode path and `www`. Dropping eight host- and length-related features gets 94.6% accuracy and 3/8 probes flagged, but the 16-feature schema is shared with M2/M5, and the model has still never seen a legitimate URL with a path, so its behaviour on such URLs is accidental rather than learned.
 - A real fix needs new data: legitimate URLs with paths, queries and no `www` (for example sampled from a popular-domains list with real page URLs), then retraining. That is not available in this repository: the supplied raw PhiUSIIL file contains no legitimate URL with a path or query (0 of 134,850), so **this limitation (T1) remains open**. No domain-grouped evaluation on path-bearing legitimate URLs has been run, and the grouped split above is by identical feature vector, not by domain.
 
+### Validation-set confirmation
+
+The separate 56,099-row M5 validation dataset exhibits the same structural
+bias:
+
+- All 34,263 legitimate examples (label 1) have zero path and query length.
+- 12,147 of 21,836 phishing examples (label 0) have a non-zero path.
+- 1,289 phishing examples have a non-zero query.
+- All legitimate examples use HTTPS and have at least one subdomain.
+
+This validation dataset therefore does not establish generalisation to
+legitimate URLs containing paths or query parameters. It must not be
+presented as evidence that the shortcut has been resolved.
+
+The existing model is retained without retraining. A reliable fix requires
+a representative, independently labelled dataset containing diverse
+legitimate and phishing URLs.
+
 **Consequences for integration:** the pipeline, API and drift/adaptation plumbing are valid for testing and demos on PhiUSIIL-style data (`https://www.<domain>` for legitimate, anything else for phishing). Any claim of real-world URL classification quality is not supported by this model.
 
 ### Conflicting duplicate feature vectors
