@@ -20,7 +20,7 @@ data/streams/*
 
 # Model files
 *.pkl
-*.joblib
+# models/*.joblib are intentionally committed (adaptation workflows load them)
 
 # Experiment outputs
 evaluation/results/*
@@ -29,3 +29,13 @@ evaluation/logs/*
 # OS files
 .DS_Store
 Thumbs.db
+
+evaluation/m3_runtime/
+models/active.json
+models/adapted/
+models/adaptation/
+data/replay/replay_buffer.json
+
+evaluation/seed_runs/
+
+phase3_*results.json

@@ -1,0 +1,81 @@
+# PHISHING URL DETECTION PROJECT
+## DATASET INVESTIGATION REPORT
+
+---
+
+### 1. DATASET OVERVIEW
+
+- Total rows: 235,795
+- Total columns: 17
+- Unique feature vectors: 27,886
+- Exact duplicate rows: 207,667
+
+### 2. LABEL MAPPING
+
+The original PhiUSIIL dataset uses the following raw label convention:
+
+- Raw label `0` = Phishing
+- Raw label `1` = Legitimate
+
+The project converts the labels exactly once using:
+
+```python
+y = (df["label"] == 0).astype(int)
+```
+
+The resulting model label convention is:
+
+- Model label `0` = Legitimate
+- Model label `1` = Phishing
+
+Original raw label counts:
+
+- Raw label 0 (Phishing): 100,945
+- Raw label 1 (Legitimate): 134,850
+
+### 3. CONFLICTING LABEL INVESTIGATION
+
+- Conflicting feature vectors: 242
+- Rows belonging to conflicting groups: 130,681
+
+**Label distribution within conflicting groups (converted model labels):**
+
+- Phishing (model label 1): 129,647 (99.20876%)
+- Legitimate (model label 0): 1,034 (0.79124%)
+
+Each conflicting feature vector contains both labels.
+
+### 4. GROUPED TRAIN-TEST EVALUATION
+
+- Training samples: 179,696
+- Testing samples: 56,099
+- Overlapping feature vectors: 0
+
+Results:
+
+- Accuracy: 99.62%
+- ROC-AUC: 99.78%
+
+Confusion Matrix (true labels as rows, predicted labels as columns; class order 0 = Legitimate, 1 = Phishing):
+
+```text
+[[34234, 29],
+ [184, 21652]]
+```
+
+### 5. ORIGINAL BASELINE
+
+- Training samples: 188,636
+- Testing samples: 47,159
+- Accuracy: 99.60%
+- ROC-AUC: 99.78%
+
+### 6. CONCLUSION
+
+A grouped train-test split was performed to prevent identical feature vectors from appearing in both training and testing sets.
+
+The grouped evaluation achieved 99.62% accuracy and 99.78% ROC-AUC.
+
+The original dataset was not modified. The grouped evaluation was performed separately.
+
+These results do not establish performance under future concept drift.

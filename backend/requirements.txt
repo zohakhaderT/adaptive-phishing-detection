@@ -1,0 +1,2 @@
+# Dependencies are pinned in the repository root requirements.txt.
+-r ../requirements.txt

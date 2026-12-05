@@ -10,10 +10,54 @@ stream:
 
 drift:
   enabled: true
+  # Individual feature PSI cutoff (0.20 indicates significant individual distribution shift)
+  # Note: Configurable experimental default requiring calibration for specific network profiles
+  psi_feature_threshold: 0.20
+  # Aggregate drift-score threshold triggering adaptation/retraining (0.25 indicates 25% of features shifted)
+  drift_score_threshold: 0.25
+  # Number of empirical quantile bins for continuous features
+  bins: 10
+  # Smoothing constant (Laplace/epsilon smoothing) preventing division by zero and log(0)
+  epsilon: 1.0e-6
+  # Aggregation method to compute system drift score:
+  # - 'fraction_shifted' (default): proportion of features with PSI >= psi_feature_threshold
+  # - 'mean': arithmetic mean of PSI values across all monitored features
+  # - 'max': peak PSI score observed among monitored features
+  aggregation_method: "fraction_shifted"
+  monitored_features:
+    - url_length
+    - hostname_length
+    - path_length
+    - query_length
+    - num_digits
+    - num_dots
+    - num_hyphens
+    - num_underscores
+    - num_at_symbols
+    - num_percent_symbols
+    - num_slashes
+    - num_query_parameters
+    - num_subdomains
+    - has_ip_address
+    - uses_https
+    - has_suspicious_keyword
 
 adaptation:
   enabled: true
 
+  # Phase 4 - Configuration and persistence
+  label_mode: pseudo
+  confidence_threshold: 0.85
+  model_storage_dir: "models/adaptation"
+
+  # Phase 3 independent validation
+  pseudo_label_max_class_imbalance_ratio: 4.0
+  validation_enabled: true
+  validation_data_path: "data/validation/validation.csv"
+  validation_macro_f1_min_improvement: 0.001
+  validation_max_recall_drop: 0.02
+
 replay:
   enabled: true
   buffer_size: 1000
+  storage_path: "data/replay/replay_buffer.json"

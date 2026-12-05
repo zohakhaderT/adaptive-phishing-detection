@@ -1,0 +1,11 @@
+url,true_label,all_16_features (shipped),drop_path_features,drop_path_features_and_url_length,drop_path_url_length_and_host_structure
+https://www.google.com,0,0.0025,0.003,0.0072,0.0679
+https://google.com,0,0.9994,0.9987,1.0,0.0679
+http://google.com/,0,1.0,1.0,1.0,1.0
+https://www.google.com/search?q=weather,0,1.0,1.0,0.0072,0.0679
+https://github.com/torvalds/linux,0,1.0,1.0,1.0,0.0679
+https://docs.python.org/3/library/os.html,0,1.0,1.0,0.999,0.5313
+https://en.wikipedia.org/wiki/Phishing,0,1.0,1.0,0.0285,0.0679
+https://www.amazon.com/dp/B08N5WRWNW,0,1.0,1.0,0.5639,0.8103
+http://secure-login.paypa1-verify.com/account/update,1,1.0,1.0,1.0,1.0
+http://192.168.10.5/bank/signin.php?id=123,1,1.0,1.0,1.0,1.0
