@@ -86,3 +86,18 @@ legitimate and phishing URLs.
 ### Conflicting duplicate feature vectors
 
 The dataset investigation found feature vectors associated with both labels. Grouping identical feature vectors prevents exact-vector overlap between train and test, but it cannot resolve contradictory labels for indistinguishable feature rows. The reported grouped metrics must be interpreted with this limitation; this split is not domain-level or future-time validation.
+
+## Dataset Safety Warning
+
+**Warning: This repository contains real phishing URLs for research and educational purposes. Do not open, visit, click, or interact with these URLs.** Treat all URL values in the dataset as untrusted. They are retained for offline analysis and model development only.
+
+## Dataset Attribution and License
+
+This project uses data from the **PhiUSIIL Phishing URL (Website) Dataset** by Arvind Prasad and Shalini Chandra, provided through the UCI Machine Learning Repository.
+
+- **Source:** https://archive.ics.uci.edu/dataset/967/phiusiil+phishing+url+dataset
+- **Dataset citation:** Prasad, A. & Chandra, S. (2024). *PhiUSIIL Phishing URL (Website) [Dataset].* UCI Machine Learning Repository.
+- **DOI:** https://doi.org/10.1016/j.cose.2023.103545
+- **License:** Creative Commons Attribution 4.0 International (CC BY 4.0): https://creativecommons.org/licenses/by/4.0/
+
+The original dataset is attributed to its authors and source. The dataset is used and redistributed in accordance with its stated license. Please retain this attribution when reusing the dataset.
