@@ -20,7 +20,7 @@ export default function Scanner() {
     {!modelLoaded && <ModelUnavailableBanner />}
     <h1 className="text-2xl font-semibold">URL Scanner</h1>
     <p className="rounded border border-line bg-panel px-3 py-2 text-xs text-muted">
-      <strong>Known limitation:</strong> The base model was trained on the PhiUSIIL dataset, where legitimate URLs are almost exclusively bare root domains without paths. As a result, legitimate real-world URLs that contain paths (for example <code>https://github.com/torvalds/linux</code>) may be scored as <code>PHISHING</code>.
+      <strong>Known limitation:</strong> The base model was trained on the PhiUSIIL dataset, where legitimate URLs are almost exclusively bare <code>https://www.domain</code> homepages without paths, queries, or trailing slashes. As a result, legitimate real-world URLs that contain paths, queries, trailing slashes, HTTP, or are missing <code>www.</code> (for example <code>https://github.com/torvalds/linux</code>) may be scored as <code>PHISHING</code>.
     </p>
     <form onSubmit={run} className="flex flex-col gap-2 sm:flex-row" noValidate>
       <label htmlFor="url" className="sr-only">URL to analyze</label>
@@ -34,6 +34,7 @@ export default function Scanner() {
     {busy && <p role="status" className="text-sm text-muted">{steps[step]}</p>}
     {res && <div className="grid gap-4 lg:grid-cols-2">
       <Card title="Prediction"><p className={`text-3xl font-semibold ${res.prediction === "PHISHING" ? "text-threat" : "text-stable"}`}>{res.prediction}</p>
+        {res.formatWarning && <p role="status" className="mt-2 rounded border border-drift/40 bg-ink px-2.5 py-1.5 text-xs text-drift">Format not validated, verify manually</p>}
         <dl className="mt-4 grid grid-cols-2 gap-2 text-sm">
           <dt className="text-muted">Confidence</dt><dd>{pct(res.confidence)}</dd>
           <dt className="text-muted">Phishing probability</dt><dd>{pct(res.phishingProbability)}</dd>

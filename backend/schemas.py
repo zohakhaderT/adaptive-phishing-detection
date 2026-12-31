@@ -81,6 +81,7 @@ class URLScanResult(BaseModel):
     timestamp: str
     features: List[FeatureIndicator]
     explanationSource: Literal["global_feature_importance", "none"]
+    formatWarning: bool = False
 
 
 class DriftEvent(BaseModel):

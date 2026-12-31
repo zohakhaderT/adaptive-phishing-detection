@@ -39,6 +39,7 @@ export interface URLScanResult {
   timestamp: string;
   features: FeatureIndicator[];
   explanationSource: "global_feature_importance" | "none";
+  formatWarning: boolean;
 }
 
 export interface DriftEvent {

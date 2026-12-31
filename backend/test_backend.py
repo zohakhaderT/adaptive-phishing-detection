@@ -583,3 +583,50 @@ def test_real_m1_model_and_extractor_prediction_schema(
     assert len(parsed.features) == 16
     assert parsed.explanationSource == "global_feature_importance"
     assert 0.0 <= parsed.phishingProbability <= 1.0
+
+
+def test_drift_warning_threshold_band(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    results_dir = tmp_path / "eval_results"
+    results_dir.mkdir()
+    (results_dir / "drift_events.csv").write_text(
+        "window_id,drift,score,timestamp,f1,affected_features\n"
+        "1,false,0.1874,2026-12-01T10:00:00Z,0.99,\n"
+        "2,false,0.1875,2026-12-01T10:05:00Z,0.97,url_length|hostname_length|path_length\n"
+        "3,false,0.2499,2026-12-01T10:10:00Z,0.96,url_length|hostname_length|path_length\n"
+        "4,true,0.2500,2026-12-01T10:15:00Z,0.85,url_length|hostname_length|path_length|num_digits\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(services, "RESULTS_DIR", results_dir)
+
+    history = client.get("/drift/history").json()
+    assert [e["kind"] for e in history] == ["Stable", "Warning", "Warning", "Drift Detected"]
+
+    # Point latest row at a warning window (0.1875) and check /drift/status
+    (results_dir / "drift_events.csv").write_text(
+        "window_id,drift,score,timestamp,f1,affected_features\n"
+        "1,false,0.1250,2026-12-01T10:00:00Z,0.99,\n"
+        "2,false,0.1875,2026-12-01T10:05:00Z,0.97,url_length|hostname_length|path_length\n",
+        encoding="utf-8",
+    )
+    status = client.get("/drift/status").json()
+    assert status["state"] == "WARNING"
+    assert client.get("/status").json()["driftStatus"] == "WARNING"
+
+
+def test_format_warning_for_unvalidated_url_shapes():
+    ok = client.post("/predict", json={"url": "https://www.wikipedia.org"}).json()
+    assert ok["formatWarning"] is False
+
+    for unvalidated in (
+        "https://www.wikipedia.org/",
+        "http://www.wikipedia.org",
+        "https://wikipedia.org",
+        "https://www.wikipedia.org/wiki/Python",
+        "https://www.wikipedia.org?q=1",
+        "https://user@www.wikipedia.org",
+        "https://www.wikipedia.org:8080",
+    ):
+        res = client.post("/predict", json={"url": unvalidated}).json()
+        assert res["formatWarning"] is True, unvalidated
+        expected = "PHISHING" if res["phishingProbability"] >= 0.5 else "LEGITIMATE"
+        assert res["prediction"] == expected
