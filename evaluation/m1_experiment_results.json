@@ -1,0 +1,43 @@
+{
+  "pass_criteria": {
+    "min_accuracy": 0.9,
+    "max_fpr": 0.05,
+    "min_phishing_recall": 0.9
+  },
+  "splits": {
+    "train_real": 218587,
+    "train_generated": 20000,
+    "val": 64873,
+    "test": 64356
+  },
+  "best_ngram_C": 2.0,
+  "test_metrics": {
+    "current_16feat": {
+      "n_total": 64356,
+      "n_legit": 46538,
+      "n_phishing": 17818,
+      "accuracy": 0.7122,
+      "fpr": 0.3943,
+      "phishing_recall": 0.9904,
+      "passed": false
+    },
+    "candidate_16feat": {
+      "n_total": 64356,
+      "n_legit": 46538,
+      "n_phishing": 17818,
+      "accuracy": 0.9531,
+      "fpr": 0.0367,
+      "phishing_recall": 0.9264,
+      "passed": true
+    },
+    "candidate_ngram": {
+      "n_total": 64356,
+      "n_legit": 46538,
+      "n_phishing": 17818,
+      "accuracy": 0.9648,
+      "fpr": 0.0254,
+      "phishing_recall": 0.9392,
+      "passed": true
+    }
+  }
+}
