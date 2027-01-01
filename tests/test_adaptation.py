@@ -436,7 +436,7 @@ def test_transactional_failure_injection_stages_and_commits(tmp_path, monkeypatc
     # 1. Model staging failure
     m_dir1 = tmp_path / "models_stage_fail"
     up1 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir1))
-    ad1 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up1)
+    ad1 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path), validation_enabled=False), model_updater=up1)
     monkeypatch.setattr(up1, "_stage_model_version", lambda *a, **k: (_ for _ in ()).throw(OSError("model stage failed")))
     res1 = ad1.run_adaptation({"drift_detected": True}, window, pipeline=model, predict_proba=probs)
     assert res1["status"] == "failed" and res1["updated"] is False and res1["model"] is model
@@ -445,7 +445,7 @@ def test_transactional_failure_injection_stages_and_commits(tmp_path, monkeypatc
     # 2. Replay staging failure
     m_dir2 = tmp_path / "models_replay_stage_fail"
     up2 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir2))
-    ad2 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up2)
+    ad2 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path), validation_enabled=False), model_updater=up2)
     monkeypatch.setattr(ad2.replay_buffer, "stage_save", lambda *a, **k: (_ for _ in ()).throw(OSError("replay stage failed")))
     res2 = ad2.run_adaptation({"drift_detected": True}, window, pipeline=model, predict_proba=probs)
     assert res2["status"] == "failed" and res2["updated"] is False and res2["model"] is model
@@ -454,7 +454,7 @@ def test_transactional_failure_injection_stages_and_commits(tmp_path, monkeypatc
     # 3. Model commit failure (os.replace fails when committing model_v1)
     m_dir3 = tmp_path / "models_commit_fail"
     up3 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir3))
-    ad3 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up3)
+    ad3 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path), validation_enabled=False), model_updater=up3)
     real_replace = os.replace
 
     def fail_model_replace(src, dst):
@@ -470,7 +470,7 @@ def test_transactional_failure_injection_stages_and_commits(tmp_path, monkeypatc
     # 4. Replay commit failure (os.replace fails on replay.json AFTER model commit -> must roll back model)
     m_dir4 = tmp_path / "models_replay_commit_fail"
     up4 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir4))
-    ad4 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up4)
+    ad4 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path), validation_enabled=False), model_updater=up4)
 
     def fail_replay_replace(src, dst):
         if str(dst) == str(replay_path):
@@ -563,7 +563,7 @@ def test_label_mode_verified_eval_only_and_pseudo_rejects_ground_truth():
         AdaptationPipeline(config=AdaptationConfig(confidence_threshold=0.70))
 
     model = _train_real_xgb_on_member1_features()
-    verified_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="verified"))
+    verified_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="verified", validation_enabled=False))
     eval_res = verified_adapter.run_adaptation(
         drift_event={"drift_detected": True},
         window_data={
@@ -582,7 +582,7 @@ def test_label_mode_verified_eval_only_and_pseudo_rejects_ground_truth():
     assert eval_res["evaluation_accuracy"] is not None
     assert len(verified_adapter.replay_buffer) == 0
 
-    pseudo_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="pseudo"))
+    pseudo_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="pseudo", validation_enabled=False))
     rejected_gt = pseudo_adapter.run_adaptation(
         drift_event={"drift_detected": True},
         window_data={
@@ -899,7 +899,7 @@ def test_analyst_verified_trains_and_improves_accuracy_on_shifted_data():
         labels_budget[idx] = int(y_win[idx])
 
     adapter = AdaptationPipeline(
-        config=AdaptationConfig(label_mode="analyst_verified", retrain_from_scratch=True)
+        config=AdaptationConfig(label_mode="analyst_verified", retrain_from_scratch=True, validation_enabled=False)
     )
     res = adapter.run_adaptation(
         drift_event={"drift_detected": True, "drift_score": 0.65, "window_id": "w_shift"},
@@ -922,7 +922,7 @@ def test_analyst_verified_trains_and_improves_accuracy_on_shifted_data():
 
 def test_analyst_verified_ignores_unlabelled_rows_and_skips_without_labels():
     model = _train_real_xgb_on_member1_features()
-    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified"))
+    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified", validation_enabled=False))
 
     # All unlabeled -> skipped
     res_none = adapter.run_adaptation(
@@ -963,7 +963,7 @@ def test_analyst_verified_ignores_unlabelled_rows_and_skips_without_labels():
 
 def test_analyst_verified_single_class_labels_skip_safely():
     model = _train_real_xgb_on_member1_features()
-    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified"))
+    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified", validation_enabled=False))
     res = adapter.run_adaptation(
         drift_event={"drift_detected": True},
         window_data={
@@ -982,7 +982,7 @@ def test_analyst_verified_single_class_labels_skip_safely():
 
 def test_analyst_verified_rejects_invalid_labels():
     model = _train_real_xgb_on_member1_features()
-    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified"))
+    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified", validation_enabled=False))
     for bad_labels in ([0, 2], [-1, 1], ["phishing", 0]):
         res = adapter.run_adaptation(
             drift_event={"drift_detected": True},
@@ -1007,7 +1007,7 @@ def test_analyst_verified_rollback_on_replay_failure(tmp_path, monkeypatch):
     model_dir = tmp_path / "models"
     updater = ModelUpdater(base_estimator=model, model_storage_dir=str(model_dir))
     adapter = AdaptationPipeline(
-        config=AdaptationConfig(label_mode="analyst_verified", replay_buffer_path=str(replay_path)),
+        config=AdaptationConfig(label_mode="analyst_verified", replay_buffer_path=str(replay_path), validation_enabled=False),
         model_updater=updater,
     )
     real_replace = os.replace
@@ -1042,7 +1042,7 @@ def test_pseudo_and_verified_modes_unchanged_regression():
     model = _train_real_xgb_on_member1_features()
     urls = ["https://safe.example.org/docs", "http://bad-login.test/verify"]
 
-    pseudo_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="pseudo"))
+    pseudo_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="pseudo", validation_enabled=False))
     res_p_gt = pseudo_adapter.run_adaptation(
         {"drift_detected": True}, {"window_id": "p1", "urls": urls, "labels": [0, 1]}, pipeline=model
     )
@@ -1056,7 +1056,7 @@ def test_pseudo_and_verified_modes_unchanged_regression():
     )
     assert res_p_ok["status"] == "performed"
 
-    verified_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="verified"))
+    verified_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="verified", validation_enabled=False))
     res_v = verified_adapter.run_adaptation(
         {"drift_detected": True}, {"window_id": "v1", "urls": urls, "labels": [0, 1]}, pipeline=model
     )
@@ -1071,7 +1071,7 @@ def test_commit_phase_replay_save_failure_rolls_back_committed_model(tmp_path, m
     model_dir = tmp_path / "models"
     updater = ModelUpdater(base_estimator=model, model_storage_dir=str(model_dir))
     adapter = AdaptationPipeline(
-        config=AdaptationConfig(label_mode="analyst_verified", replay_buffer_path=str(replay_path)),
+        config=AdaptationConfig(label_mode="analyst_verified", replay_buffer_path=str(replay_path), validation_enabled=False),
         model_updater=updater,
     )
 
@@ -1572,3 +1572,42 @@ def test_verified_record_rejects_mismatched_provenance_lengths():
             },
             FEATURE_COLUMNS,
         )
+
+
+def test_validation_gate_defaults_and_blocks_missing_or_errored_validation(tmp_path):
+    """M3: validation_enabled=True by default; missing/errored/rejected validation blocks update."""
+    cfg = AdaptationConfig()
+    assert cfg.validation_enabled is True
+    assert cfg.validation_data_path is not None
+    assert cfg.validation_data_path.endswith("validation.csv")
+
+    model = _train_real_xgb_on_member1_features()
+    window = {
+        "window_id": "val_gate_block",
+        "urls": ["https://safe.example.org/docs", "http://bad-login.test/verify"],
+        "labels": [0, 1],
+    }
+
+    # Missing validation file -> no update
+    missing_cfg = AdaptationConfig(
+        label_mode="analyst_verified",
+        validation_enabled=True,
+        validation_data_path=str(tmp_path / "does_not_exist.csv"),
+    )
+    adapter_missing = AdaptationPipeline(config=missing_cfg, model_updater=ModelUpdater(base_estimator=model))
+    res_missing = adapter_missing.run_adaptation({"drift_detected": True}, window, pipeline=model)
+    assert res_missing["updated"] is False
+    assert res_missing["model"] is model
+
+    # Errored (corrupt) validation file -> no update
+    bad_csv = tmp_path / "bad_validation.csv"
+    bad_csv.write_text("col_a,col_b\n1,2\n", encoding="utf-8")
+    err_cfg = AdaptationConfig(
+        label_mode="analyst_verified",
+        validation_enabled=True,
+        validation_data_path=str(bad_csv),
+    )
+    adapter_err = AdaptationPipeline(config=err_cfg, model_updater=ModelUpdater(base_estimator=model))
+    res_err = adapter_err.run_adaptation({"drift_detected": True}, window, pipeline=model)
+    assert res_err["updated"] is False
+    assert res_err["model"] is model

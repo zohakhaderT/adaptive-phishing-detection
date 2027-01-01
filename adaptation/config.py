@@ -65,9 +65,9 @@ class AdaptationConfig:
     model_storage_dir: Optional[str] = None
     replay_buffer_path: Optional[str] = None
 
-    # Independent candidate-validation gate; enable after preparing local artifacts.
-    validation_enabled: bool = False
-    validation_data_path: Optional[str] = None
+    # Independent candidate-validation gate; enabled by default against fixed validation set.
+    validation_enabled: bool = True
+    validation_data_path: Optional[str] = "data/validation/validation.csv"
     validation_macro_f1_min_improvement: float = 0.01
     validation_max_recall_drop: float = 0.02
     # Maximum majority/minority pseudo-label count ratio allowed per incoming batch.
