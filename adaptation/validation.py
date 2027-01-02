@@ -5,7 +5,7 @@ added to adaptation training or replay memory.
 """
 
 from pathlib import Path
-from typing import Any, Dict, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -93,6 +93,9 @@ def evaluate_candidate(
     feature_columns: Sequence[str],
     min_macro_f1_improvement: float = 0.01,
     max_recall_drop: float = 0.02,
+    drift_validation_frame: Optional[pd.DataFrame] = None,
+    baseline_fixed_macro_f1: Optional[float] = None,
+    fixed_macro_f1_tolerance: float = 0.0025,
 ) -> Dict[str, Any]:
     """Compare incumbent and candidate on the same untouched validation rows."""
     columns = list(feature_columns)
@@ -113,11 +116,24 @@ def evaluate_candidate(
         for key in ("macro_f1", "balanced_accuracy", "legitimate_recall", "phishing_recall", "accuracy")
     }
     checks = {
-        "macro_f1_improved": deltas["macro_f1"] >= float(min_macro_f1_improvement),
         "balanced_accuracy_not_regressed": deltas["balanced_accuracy"] >= -float(max_recall_drop),
         "legitimate_recall_preserved": deltas["legitimate_recall"] >= -float(max_recall_drop),
         "phishing_recall_preserved": deltas["phishing_recall"] >= -float(max_recall_drop),
     }
+    drift_metrics = None
+    if drift_validation_frame is not None and baseline_fixed_macro_f1 is not None:
+        y_drift = drift_validation_frame["label"].to_numpy(dtype=int)
+        X_drift = drift_validation_frame.loc[:, columns]
+        inc_drift = _model_metrics(incumbent, X_drift, y_drift)
+        cand_drift = _model_metrics(candidate, X_drift, y_drift)
+        drift_metrics = {"incumbent": inc_drift, "candidate": cand_drift}
+        checks["drift_macro_f1_improved"] = cand_drift["macro_f1"] > inc_drift["macro_f1"]
+        checks["fixed_macro_f1_anchored"] = (
+            candidate_metrics["macro_f1"]
+            >= float(baseline_fixed_macro_f1) - float(fixed_macro_f1_tolerance)
+        )
+    else:
+        checks["macro_f1_improved"] = deltas["macro_f1"] >= float(min_macro_f1_improvement)
     accepted = all(checks.values())
     failed = [name for name, passed in checks.items() if not passed]
     reason = (
@@ -131,5 +147,6 @@ def evaluate_candidate(
         "candidate_metrics": candidate_metrics,
         "deltas": deltas,
         "checks": checks,
+        "drift_metrics": drift_metrics,
         "validation_samples": int(len(validation_frame)),
     }
