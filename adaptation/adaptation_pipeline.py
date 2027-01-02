@@ -708,6 +708,43 @@ class AdaptationPipeline:
                     ),
                 )
 
+            fit_new = accepted_new
+            drift_val_frame = None
+            if self.config.validation_enabled and self.validation_data is not None:
+                if getattr(self, "_baseline_fixed_macro_f1", None) is None:
+                    from sklearn.metrics import f1_score
+                    val_X = self.validation_data.loc[:, list(feature_columns)]
+                    val_y = self.validation_data["label"].to_numpy(dtype=int)
+                    val_probs = np.asarray(active_model.predict_proba(val_X), dtype=float)
+                    val_classes = np.asarray(getattr(active_model, "classes_", [0, 1]))
+                    val_preds = val_classes[np.argmax(val_probs, axis=1)].astype(int)
+                    self._baseline_fixed_macro_f1 = float(
+                        f1_score(val_y, val_preds, labels=[0, 1], average="macro", zero_division=0)
+                    )
+                labels_list = [int(row["label"]) for row in accepted_new]
+                if len(accepted_new) >= 10 and len(set(labels_list)) == 2 and min(labels_list.count(0), labels_list.count(1)) >= 2:
+                    from sklearn.model_selection import train_test_split
+                    import pandas as pd
+                    fit_new, drift_val_list = train_test_split(
+                        accepted_new,
+                        test_size=0.2,
+                        stratify=labels_list,
+                        random_state=self.config.random_seed,
+                    )
+                    drift_val_frame = pd.DataFrame(
+                        [
+                            {
+                                **(
+                                    dict(row["features"])
+                                    if isinstance(row["features"], dict)
+                                    else dict(zip(feature_columns, row["features"]))
+                                ),
+                                "label": int(row["label"]),
+                            }
+                            for row in drift_val_list
+                        ]
+                    )
+
             updater_snapshot = {
                 "model": self.model_updater.model,
                 "current_version": self.model_updater.current_version,
@@ -717,7 +754,7 @@ class AdaptationPipeline:
             replay_snapshot = self.replay_buffer.snapshot_state()
 
             staged_model = self.model_updater.prepare_update(
-                new_samples=accepted_new,
+                new_samples=fit_new,
                 replay_samples=replay_samples,
                 current_model=active_model,
                 feature_columns=feature_columns,
@@ -761,6 +798,9 @@ class AdaptationPipeline:
                         feature_columns=feature_columns,
                         min_macro_f1_improvement=self.config.validation_macro_f1_min_improvement,
                         max_recall_drop=self.config.validation_max_recall_drop,
+                        drift_validation_frame=drift_val_frame,
+                        baseline_fixed_macro_f1=getattr(self, "_baseline_fixed_macro_f1", None),
+                        fixed_macro_f1_tolerance=self.config.validation_fixed_macro_f1_tolerance,
                     )
                 except Exception:
                     self.model_updater.abort_staged_update(staged_model)

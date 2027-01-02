@@ -1611,3 +1611,103 @@ def test_validation_gate_defaults_and_blocks_missing_or_errored_validation(tmp_p
     res_err = adapter_err.run_adaptation({"drift_detected": True}, window, pipeline=model)
     assert res_err["updated"] is False
     assert res_err["model"] is model
+
+def test_real_adaptation_pipeline_with_default_validation(tmp_path):
+    """Run the real adaptation pipeline with default validation on drifted data."""
+    import joblib
+    import math
+    from adaptation.config import load_config_from_yaml
+
+    config = load_config_from_yaml("config.yaml")
+    assert config.validation_enabled is True
+    config.model_storage_dir = str(tmp_path / "models")
+    config.replay_buffer_path = str(tmp_path / "replay.csv")
+    config.label_mode = "analyst_verified"
+    config.replay_sample_limit = 1000
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    drift_df = pd.read_csv("data/validation/validation_drift.csv")
+    pos = drift_df[drift_df["label"] == 1].sample(n=200, random_state=42)
+    neg = drift_df[drift_df["label"] == 0].sample(n=200, random_state=42)
+    batch_df = pd.concat([pos, neg], ignore_index=True)
+
+    feature_cols = [c for c in batch_df.columns if c != "label"]
+    X_batch = batch_df[feature_cols]
+    y_batch = batch_df["label"].to_numpy(dtype=int)
+
+    probs_before = np.asarray(base_model.predict_proba(X_batch), dtype=float)
+
+    updater = ModelUpdater(base_estimator=base_model)
+    adapter = AdaptationPipeline(config=config, model_updater=updater)
+
+    # Seed replay buffer with balanced original-distribution samples from development split
+    splits = pd.read_csv("data/validation/split_indices.csv")
+    dev_idx = splits.loc[splits["validation_split"] == "development", "row_index"].to_numpy()
+    raw_df = pd.read_csv("data/raw/PhiUSIIL_Phishing_URL_Dataset.csv", usecols=["URL", "label"]).iloc[dev_idx]
+    dev_pos = raw_df[raw_df["label"] == 1].sample(n=1000, random_state=42)
+    dev_neg = raw_df[raw_df["label"] == 0].sample(n=1000, random_state=42)
+    from adaptation.feature_adapter import extract_url_feature_dict
+    replay_seed = [
+        {
+            "features": extract_url_feature_dict(str(row.URL), feature_cols),
+            "label": 1 - int(row.label),
+            "label_source": "analyst_review",
+            "verified": True,
+        }
+        for row in pd.concat([dev_pos, dev_neg], ignore_index=True).itertuples()
+    ]
+    adapter.replay_buffer.add_samples(replay_seed)
+
+    result = adapter.run_adaptation(
+        {"drift_detected": True},
+        {
+            "window_id": "real-drift-test-1",
+            "features": X_batch,
+            "urls": None,
+            "labels": y_batch,
+            "label_source": ["analyst_review"] * len(batch_df),
+        },
+        pipeline=base_model,
+    )
+
+    assert result["updated"] is True, f"Expected update >= 1, got reason: {result.get('reason')}"
+    adapted_model = result["model"]
+    probs_after = np.asarray(adapted_model.predict_proba(X_batch), dtype=float)
+    assert not np.allclose(probs_before, probs_after), "Model predictions did not change after update"
+
+    vr = result["validation_result"]
+    assert vr is not None and vr["accepted"] is True
+    assert vr["checks"]["drift_macro_f1_improved"] is True
+    assert vr["checks"]["fixed_macro_f1_anchored"] is True
+
+    for metric_group in (vr["incumbent_metrics"], vr["candidate_metrics"], vr["drift_metrics"]["incumbent"], vr["drift_metrics"]["candidate"]):
+        for key in ("macro_f1", "balanced_accuracy", "legitimate_recall", "phishing_recall", "accuracy"):
+            val = float(metric_group[key])
+            assert math.isfinite(val) and 0.0 <= val <= 1.0, f"Invalid metric {key}={val}"
+
+
+def test_feature_parity_and_label_convention():
+    """Verify M3 feature_adapter matches baseline model feature names, order, types, and label convention."""
+    import joblib
+    from sklearn.metrics import f1_score
+    from adaptation.feature_adapter import extract_url_feature_dict, resolve_feature_columns
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    expected_cols = list(base_model.feature_names_in_)
+    resolved_cols = resolve_feature_columns(base_model)
+    assert resolved_cols == expected_cols
+
+    splits = pd.read_csv("data/validation/split_indices.csv")
+    dev_idx = splits.loc[splits["validation_split"] == "development", "row_index"].to_numpy()
+    raw_df = pd.read_csv("data/raw/PhiUSIIL_Phishing_URL_Dataset.csv", usecols=["URL", "label"]).iloc[dev_idx]
+    sub = pd.concat(
+        [raw_df[raw_df["label"] == 1].sample(200, random_state=42), raw_df[raw_df["label"] == 0].sample(200, random_state=42)],
+        ignore_index=True,
+    )
+    X_dev = pd.DataFrame([extract_url_feature_dict(str(r.URL), expected_cols) for r in sub.itertuples()])[expected_cols]
+    assert list(X_dev.columns) == expected_cols
+    assert np.isfinite(X_dev.to_numpy(dtype=float)).all()
+
+    y_canonical = 1 - sub["label"].to_numpy(dtype=int)
+    preds = base_model.predict(X_dev)
+    assert f1_score(y_canonical, preds, average="macro") >= 0.98
