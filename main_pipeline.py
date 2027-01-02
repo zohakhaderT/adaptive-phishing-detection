@@ -205,11 +205,13 @@ def development_seed_frame(columns, path="data/replay/development_seed.json"):
 
 
 # ------------------------------------------------------------ label policy
-def reveal_labels(y, p_phish, cfg):
-    """Simulates an analyst verifying the most uncertain samples of a drifted window.
+def reveal_labels(y, p_phish, cfg, seed_offset=0):
+    """Simulates an analyst verifying a reproducible seeded random sample of a drifted window.
+    Does not use ground-truth labels or model uncertainty for selection.
     Returns the true labels for those rows and NaN for all others."""
     k = min(len(y), max(cfg.min_labels, int(cfg.label_budget * len(y))))
-    pick = np.argsort(np.abs(np.asarray(p_phish) - 0.5))[:k]
+    rng = np.random.default_rng(cfg.seed + seed_offset)
+    pick = rng.choice(len(y), size=k, replace=False)
     out = pd.Series(np.nan, index=y.index, dtype=float)
     out.iloc[pick] = y.iloc[pick].astype(float)
     return out
@@ -263,7 +265,7 @@ def run_strategy(name, windows, base_model, cfg, detector, adapt, retrain, out_d
                          "drift_score": res["score"], "window_id": wid,
                          "shifted_features": res["shifted_features"]}
                 data = {"window_id": wid, "urls": None, "features": X,
-                        "labels": reveal_labels(y, p, cfg)}
+                        "labels": reveal_labels(y, p, cfg, seed_offset=wid)}
                 out = adapt(event, data, model)
                 if out["updated"]:
                     counter += 1

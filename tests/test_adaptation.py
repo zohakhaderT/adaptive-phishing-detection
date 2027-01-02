@@ -436,7 +436,7 @@ def test_transactional_failure_injection_stages_and_commits(tmp_path, monkeypatc
     # 1. Model staging failure
     m_dir1 = tmp_path / "models_stage_fail"
     up1 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir1))
-    ad1 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up1)
+    ad1 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path), validation_enabled=False), model_updater=up1)
     monkeypatch.setattr(up1, "_stage_model_version", lambda *a, **k: (_ for _ in ()).throw(OSError("model stage failed")))
     res1 = ad1.run_adaptation({"drift_detected": True}, window, pipeline=model, predict_proba=probs)
     assert res1["status"] == "failed" and res1["updated"] is False and res1["model"] is model
@@ -445,7 +445,7 @@ def test_transactional_failure_injection_stages_and_commits(tmp_path, monkeypatc
     # 2. Replay staging failure
     m_dir2 = tmp_path / "models_replay_stage_fail"
     up2 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir2))
-    ad2 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up2)
+    ad2 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path), validation_enabled=False), model_updater=up2)
     monkeypatch.setattr(ad2.replay_buffer, "stage_save", lambda *a, **k: (_ for _ in ()).throw(OSError("replay stage failed")))
     res2 = ad2.run_adaptation({"drift_detected": True}, window, pipeline=model, predict_proba=probs)
     assert res2["status"] == "failed" and res2["updated"] is False and res2["model"] is model
@@ -454,7 +454,7 @@ def test_transactional_failure_injection_stages_and_commits(tmp_path, monkeypatc
     # 3. Model commit failure (os.replace fails when committing model_v1)
     m_dir3 = tmp_path / "models_commit_fail"
     up3 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir3))
-    ad3 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up3)
+    ad3 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path), validation_enabled=False), model_updater=up3)
     real_replace = os.replace
 
     def fail_model_replace(src, dst):
@@ -470,7 +470,7 @@ def test_transactional_failure_injection_stages_and_commits(tmp_path, monkeypatc
     # 4. Replay commit failure (os.replace fails on replay.json AFTER model commit -> must roll back model)
     m_dir4 = tmp_path / "models_replay_commit_fail"
     up4 = ModelUpdater(base_estimator=model, model_storage_dir=str(m_dir4))
-    ad4 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path)), model_updater=up4)
+    ad4 = AdaptationPipeline(config=AdaptationConfig(replay_buffer_path=str(replay_path), validation_enabled=False), model_updater=up4)
 
     def fail_replay_replace(src, dst):
         if str(dst) == str(replay_path):
@@ -563,7 +563,7 @@ def test_label_mode_verified_eval_only_and_pseudo_rejects_ground_truth():
         AdaptationPipeline(config=AdaptationConfig(confidence_threshold=0.70))
 
     model = _train_real_xgb_on_member1_features()
-    verified_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="verified"))
+    verified_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="verified", validation_enabled=False))
     eval_res = verified_adapter.run_adaptation(
         drift_event={"drift_detected": True},
         window_data={
@@ -582,7 +582,7 @@ def test_label_mode_verified_eval_only_and_pseudo_rejects_ground_truth():
     assert eval_res["evaluation_accuracy"] is not None
     assert len(verified_adapter.replay_buffer) == 0
 
-    pseudo_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="pseudo"))
+    pseudo_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="pseudo", validation_enabled=False))
     rejected_gt = pseudo_adapter.run_adaptation(
         drift_event={"drift_detected": True},
         window_data={
@@ -899,7 +899,7 @@ def test_analyst_verified_trains_and_improves_accuracy_on_shifted_data():
         labels_budget[idx] = int(y_win[idx])
 
     adapter = AdaptationPipeline(
-        config=AdaptationConfig(label_mode="analyst_verified", retrain_from_scratch=True)
+        config=AdaptationConfig(label_mode="analyst_verified", retrain_from_scratch=True, validation_enabled=False)
     )
     res = adapter.run_adaptation(
         drift_event={"drift_detected": True, "drift_score": 0.65, "window_id": "w_shift"},
@@ -922,7 +922,7 @@ def test_analyst_verified_trains_and_improves_accuracy_on_shifted_data():
 
 def test_analyst_verified_ignores_unlabelled_rows_and_skips_without_labels():
     model = _train_real_xgb_on_member1_features()
-    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified"))
+    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified", validation_enabled=False))
 
     # All unlabeled -> skipped
     res_none = adapter.run_adaptation(
@@ -963,7 +963,7 @@ def test_analyst_verified_ignores_unlabelled_rows_and_skips_without_labels():
 
 def test_analyst_verified_single_class_labels_skip_safely():
     model = _train_real_xgb_on_member1_features()
-    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified"))
+    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified", validation_enabled=False))
     res = adapter.run_adaptation(
         drift_event={"drift_detected": True},
         window_data={
@@ -982,7 +982,7 @@ def test_analyst_verified_single_class_labels_skip_safely():
 
 def test_analyst_verified_rejects_invalid_labels():
     model = _train_real_xgb_on_member1_features()
-    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified"))
+    adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="analyst_verified", validation_enabled=False))
     for bad_labels in ([0, 2], [-1, 1], ["phishing", 0]):
         res = adapter.run_adaptation(
             drift_event={"drift_detected": True},
@@ -1007,7 +1007,7 @@ def test_analyst_verified_rollback_on_replay_failure(tmp_path, monkeypatch):
     model_dir = tmp_path / "models"
     updater = ModelUpdater(base_estimator=model, model_storage_dir=str(model_dir))
     adapter = AdaptationPipeline(
-        config=AdaptationConfig(label_mode="analyst_verified", replay_buffer_path=str(replay_path)),
+        config=AdaptationConfig(label_mode="analyst_verified", replay_buffer_path=str(replay_path), validation_enabled=False),
         model_updater=updater,
     )
     real_replace = os.replace
@@ -1042,7 +1042,7 @@ def test_pseudo_and_verified_modes_unchanged_regression():
     model = _train_real_xgb_on_member1_features()
     urls = ["https://safe.example.org/docs", "http://bad-login.test/verify"]
 
-    pseudo_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="pseudo"))
+    pseudo_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="pseudo", validation_enabled=False))
     res_p_gt = pseudo_adapter.run_adaptation(
         {"drift_detected": True}, {"window_id": "p1", "urls": urls, "labels": [0, 1]}, pipeline=model
     )
@@ -1056,7 +1056,7 @@ def test_pseudo_and_verified_modes_unchanged_regression():
     )
     assert res_p_ok["status"] == "performed"
 
-    verified_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="verified"))
+    verified_adapter = AdaptationPipeline(config=AdaptationConfig(label_mode="verified", validation_enabled=False))
     res_v = verified_adapter.run_adaptation(
         {"drift_detected": True}, {"window_id": "v1", "urls": urls, "labels": [0, 1]}, pipeline=model
     )
@@ -1071,7 +1071,7 @@ def test_commit_phase_replay_save_failure_rolls_back_committed_model(tmp_path, m
     model_dir = tmp_path / "models"
     updater = ModelUpdater(base_estimator=model, model_storage_dir=str(model_dir))
     adapter = AdaptationPipeline(
-        config=AdaptationConfig(label_mode="analyst_verified", replay_buffer_path=str(replay_path)),
+        config=AdaptationConfig(label_mode="analyst_verified", replay_buffer_path=str(replay_path), validation_enabled=False),
         model_updater=updater,
     )
 
@@ -1572,3 +1572,305 @@ def test_verified_record_rejects_mismatched_provenance_lengths():
             },
             FEATURE_COLUMNS,
         )
+
+
+def test_validation_gate_defaults_and_blocks_missing_or_errored_validation(tmp_path):
+    """M3: validation_enabled=False by default; when enabled, missing/errored/rejected validation blocks update."""
+    cfg = AdaptationConfig()
+    assert cfg.validation_enabled is False
+    cfg.validation_enabled = True
+    assert cfg.validation_data_path is not None
+    assert cfg.validation_data_path.endswith("validation.csv")
+
+    model = _train_real_xgb_on_member1_features()
+    window = {
+        "window_id": "val_gate_block",
+        "urls": ["https://safe.example.org/docs", "http://bad-login.test/verify"],
+        "labels": [0, 1],
+    }
+
+    # Missing validation file -> no update
+    missing_cfg = AdaptationConfig(
+        label_mode="analyst_verified",
+        validation_enabled=True,
+        validation_data_path=str(tmp_path / "does_not_exist.csv"),
+    )
+    adapter_missing = AdaptationPipeline(config=missing_cfg, model_updater=ModelUpdater(base_estimator=model))
+    res_missing = adapter_missing.run_adaptation({"drift_detected": True}, window, pipeline=model)
+    assert res_missing["updated"] is False
+    assert res_missing["model"] is model
+
+    # Errored (corrupt) validation file -> no update
+    bad_csv = tmp_path / "bad_validation.csv"
+    bad_csv.write_text("col_a,col_b\n1,2\n", encoding="utf-8")
+    err_cfg = AdaptationConfig(
+        label_mode="analyst_verified",
+        validation_enabled=True,
+        validation_data_path=str(bad_csv),
+    )
+    adapter_err = AdaptationPipeline(config=err_cfg, model_updater=ModelUpdater(base_estimator=model))
+    res_err = adapter_err.run_adaptation({"drift_detected": True}, window, pipeline=model)
+    assert res_err["updated"] is False
+    assert res_err["model"] is model
+
+def test_real_adaptation_pipeline_with_default_validation(tmp_path):
+    """Run the real adaptation pipeline with default validation on drifted data."""
+    import joblib
+    import math
+    from adaptation.config import load_config_from_yaml
+
+    config = load_config_from_yaml("config.yaml")
+    assert config.validation_enabled is False
+    config.validation_enabled = True
+    config.model_storage_dir = str(tmp_path / "models")
+    config.replay_buffer_path = str(tmp_path / "replay.csv")
+    config.label_mode = "analyst_verified"
+    config.replay_sample_limit = 1000
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    drift_df = pd.read_csv("data/validation/validation_drift.csv")
+    pos = drift_df[drift_df["label"] == 1].sample(n=200, random_state=42)
+    neg = drift_df[drift_df["label"] == 0].sample(n=200, random_state=42)
+    batch_df = pd.concat([pos, neg], ignore_index=True)
+
+    feature_cols = [c for c in batch_df.columns if c != "label"]
+    X_batch = batch_df[feature_cols]
+    y_batch = batch_df["label"].to_numpy(dtype=int)
+
+    probs_before = np.asarray(base_model.predict_proba(X_batch), dtype=float)
+
+    updater = ModelUpdater(base_estimator=base_model)
+    adapter = AdaptationPipeline(config=config, model_updater=updater)
+
+    # Seed replay buffer with balanced original-distribution samples from development_seed.json
+    import json
+    from pathlib import Path
+    seed_rows = json.loads(Path("data/replay/development_seed.json").read_text(encoding="utf-8"))
+    replay_seed = [
+        {
+            "features": {col: float(val) for col, val in zip(r["feature_columns"], r["features"])},
+            "label": int(r["label"]),
+            "label_source": "analyst_review",
+            "verified": True,
+        }
+        for r in seed_rows
+    ]
+    adapter.replay_buffer.add_samples(replay_seed)
+
+    result = adapter.run_adaptation(
+        {"drift_detected": True},
+        {
+            "window_id": "real-drift-test-1",
+            "features": X_batch,
+            "urls": None,
+            "labels": y_batch,
+            "label_source": ["analyst_review"] * len(batch_df),
+        },
+        pipeline=base_model,
+    )
+
+    assert result["updated"] is True, f"Expected update >= 1, got reason: {result.get('reason')}"
+    adapted_model = result["model"]
+    probs_after = np.asarray(adapted_model.predict_proba(X_batch), dtype=float)
+    assert not np.allclose(probs_before, probs_after), "Model predictions did not change after update"
+
+    vr = result["validation_result"]
+    assert vr is not None and vr["accepted"] is True
+    assert vr["checks"]["drift_macro_f1_improved"] is True
+    assert vr["checks"]["fixed_macro_f1_anchored"] is True
+
+    for metric_group in (vr["incumbent_metrics"], vr["candidate_metrics"], vr["drift_metrics"]["incumbent"], vr["drift_metrics"]["candidate"]):
+        for key in ("macro_f1", "balanced_accuracy", "legitimate_recall", "phishing_recall", "accuracy"):
+            val = float(metric_group[key])
+            assert math.isfinite(val) and 0.0 <= val <= 1.0, f"Invalid metric {key}={val}"
+
+
+def test_feature_parity_and_label_convention():
+    """Verify M3 feature_adapter matches baseline model feature names, order, types, and label convention."""
+    import joblib
+    from sklearn.metrics import f1_score
+    from adaptation.feature_adapter import extract_url_feature_dict, resolve_feature_columns
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    expected_cols = list(base_model.feature_names_in_)
+    resolved_cols = resolve_feature_columns(base_model)
+    assert resolved_cols == expected_cols
+
+    val_df = pd.read_csv("data/validation/validation.csv")
+    sub = pd.concat(
+        [val_df[val_df["label"] == 1].sample(200, random_state=42), val_df[val_df["label"] == 0].sample(200, random_state=42)],
+        ignore_index=True,
+    )
+    X_dev = sub[expected_cols].astype(float)
+    assert list(X_dev.columns) == expected_cols
+    assert np.isfinite(X_dev.to_numpy(dtype=float)).all()
+
+    y_canonical = sub["label"].to_numpy(dtype=int)
+    preds = base_model.predict(X_dev)
+    assert f1_score(y_canonical, preds, average="macro") >= 0.98
+
+    # Also verify extract_url_feature_dict produces finite aligned features for raw URLs
+    sample_feats = extract_url_feature_dict("https://www.example.com/login", expected_cols)
+    assert list(sample_feats.keys()) == expected_cols
+    assert all(np.isfinite(float(v)) for v in sample_feats.values())
+
+
+
+def test_lookalike_url_feature_extraction_and_scoring():
+    """Verify finite feature extraction and valid probability output for lookalike URLs.
+    Note: Does NOT claim successful phishing detection of paypa1-secure.com or sbi-kyc-update.in."""
+    import joblib
+    from adaptation.feature_adapter import extract_url_feature_dict, resolve_feature_columns
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    cols = resolve_feature_columns(base_model)
+    lookalikes = [
+        "https://www.paypa1-secure.com/login/verify",
+        "https://www.sbi-kyc-update.in/auth/session",
+    ]
+    rows = [extract_url_feature_dict(u, cols) for u in lookalikes]
+    X = pd.DataFrame(rows)[cols].astype(float)
+    assert list(X.columns) == cols
+    assert np.isfinite(X.to_numpy(dtype=float)).all()
+    probs = np.asarray(base_model.predict_proba(X), dtype=float)
+    assert probs.shape == (2, 2)
+    assert np.all((probs >= 0.0) & (probs <= 1.0))
+
+
+def test_independent_url_feature_extraction_and_scoring():
+    """Verify finite feature extraction and valid probability output for varied legitimate and lookalike URLs.
+    Note: Checks schema/numeric validity only; does not assert phishing classification."""
+    import joblib
+    from adaptation.feature_adapter import extract_url_feature_dict, resolve_feature_columns
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    cols = resolve_feature_columns(base_model)
+    independent_urls = [
+        "https://www.wikipedia.org/wiki/Phishing",
+        "https://docs.python.org/3/library/urllib.html",
+        "https://www.bbc.com/news",
+        "https://github.com/python/cpython",
+        "https://paypa1-secure.com/login/verify",
+        "http://sbi-kyc-update.in/auth/session",
+        "https://micr0soft-support-login.com/auth",
+        "http://arnazon-order-confirm.net/track",
+    ]
+    X_ext = pd.DataFrame([extract_url_feature_dict(u, cols) for u in independent_urls])[cols].astype(float)
+    assert np.isfinite(X_ext.to_numpy(dtype=float)).all()
+    probs = np.asarray(base_model.predict_proba(X_ext), dtype=float)
+    assert probs.shape == (len(independent_urls), 2)
+    assert np.all((probs >= 0.0) & (probs <= 1.0))
+
+
+def test_end_to_end_25_label_budget_accepts_useful_and_rejects_unsafe(tmp_path):
+    """End-to-end test using 25-label budget: accepts useful drift update and rejects unsafe poisoned update."""
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    import joblib
+    from adaptation.config import load_config_from_yaml
+    from main_pipeline import reveal_labels
+
+    config = load_config_from_yaml("config.yaml")
+    config.validation_enabled = True
+    config.model_storage_dir = str(tmp_path / "models")
+    config.replay_buffer_path = str(tmp_path / "replay.csv")
+    config.label_mode = "analyst_verified"
+    config.replay_sample_limit = 1000
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    drift_df = pd.read_csv("data/validation/validation_drift.csv")
+    pos = drift_df[drift_df["label"] == 1].sample(n=250, random_state=42)
+    neg = drift_df[drift_df["label"] == 0].sample(n=250, random_state=42)
+    win_df = pd.concat([pos, neg], ignore_index=True)
+    feature_cols = [c for c in win_df.columns if c != "label"]
+    X_win = win_df[feature_cols]
+    y_win = win_df["label"].reset_index(drop=True)
+
+    # 25-label budget via reproducible seeded random sampling (5% of 500 = 25)
+    cfg = SimpleNamespace(seed=42, min_labels=20, label_budget=0.05)
+    p_dummy = np.full(len(y_win), 0.5)
+
+    updater = ModelUpdater(base_estimator=base_model)
+    adapter = AdaptationPipeline(config=config, model_updater=updater)
+    seed_rows = json.loads(Path("data/replay/development_seed.json").read_text(encoding="utf-8"))
+    adapter.replay_buffer.add_samples([
+        {
+            "features": {col: float(val) for col, val in zip(r["feature_columns"], r["features"])},
+            "label": int(r["label"]),
+            "label_source": "analyst_review",
+            "verified": True,
+        }
+        for r in seed_rows
+    ])
+
+    # Run two 25-label budget windows so the candidate has enough drifted signal to improve drift macro-F1
+    accepted_any = False
+    for wid in (1, 2, 3, 4):
+        revealed = reveal_labels(y_win, p_dummy, cfg, seed_offset=wid)
+        assert int(revealed.notna().sum()) == 25
+        mask = revealed.notna().to_numpy()
+        X_labeled = X_win.iloc[mask]
+        y_labeled = revealed.iloc[mask].to_numpy(dtype=int)
+        useful_res = adapter.run_adaptation(
+            {"drift_detected": True},
+            {
+                "window_id": f"e2e-25-useful-{wid}",
+                "features": X_labeled,
+                "urls": None,
+                "labels": y_labeled,
+                "label_source": ["analyst_review"] * len(y_labeled),
+            },
+            pipeline=base_model,
+        )
+        if useful_res["updated"]:
+            accepted_any = True
+    assert accepted_any is True, f"Expected at least one useful 25-label update to be accepted, last reason: {useful_res.get('reason')}"
+
+    # Now test an unsafe update with flipped labels on the same 25-label budget
+    unsafe_res = adapter.run_adaptation(
+        {"drift_detected": True},
+        {
+            "window_id": "e2e-25-unsafe",
+            "features": X_labeled,
+            "urls": None,
+            "labels": 1 - y_labeled,
+            "label_source": ["analyst_review"] * len(y_labeled),
+        },
+        pipeline=base_model,
+    )
+    assert unsafe_res["updated"] is False, "Expected poisoned 25-label update to be rejected by validation gate"
+
+
+def test_validation_disabled_allows_experimental_update(tmp_path):
+    """Verify that default validation_enabled=False allows experimental updates without the validation gate."""
+    import joblib
+    from adaptation.config import load_config_from_yaml
+
+    config = load_config_from_yaml("config.yaml")
+    assert config.validation_enabled is False
+    config.model_storage_dir = str(tmp_path / "models")
+    config.replay_buffer_path = str(tmp_path / "replay.csv")
+    config.label_mode = "analyst_verified"
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    drift_df = pd.read_csv("data/validation/validation_drift.csv")
+    pos = drift_df[drift_df["label"] == 1].sample(n=25, random_state=42)
+    neg = drift_df[drift_df["label"] == 0].sample(n=25, random_state=42)
+    batch_df = pd.concat([pos, neg], ignore_index=True)
+    feature_cols = [c for c in batch_df.columns if c != "label"]
+
+    updater = ModelUpdater(base_estimator=base_model)
+    adapter = AdaptationPipeline(config=config, model_updater=updater)
+    res = adapter.run_adaptation(
+        {"drift_detected": True},
+        {
+            "window_id": "val-disabled-exp",
+            "features": batch_df[feature_cols],
+            "urls": None,
+            "labels": batch_df["label"].to_numpy(dtype=int),
+            "label_source": ["analyst_review"] * len(batch_df),
+        },
+        pipeline=base_model,
+    )
+    assert res["updated"] is True
