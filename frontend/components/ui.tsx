@@ -51,7 +51,7 @@ export const VersionMismatchBanner = ({ servedVersion, lastPipelineVersion }: { 
   <div role="alert" className="mb-4 flex items-center gap-2 rounded border border-drift/40 bg-panel px-3 py-2 text-xs text-drift">
     <AlertTriangle size={14} aria-hidden />
     <span>
-      <strong>Version mismatch:</strong> Pipeline logs record adapted model <code>{lastPipelineVersion ?? "?"}</code>, while the API is currently serving <code>{servedVersion}</code>. Update or reload <code>models/active.json</code> to serve the adapted model.
+      <strong>Version mismatch:</strong> Pipeline logs record adapted model <code>{lastPipelineVersion ?? "?"}</code>, while the API is currently serving <code>{servedVersion}</code>. Adapted models are experimental and are published only when the pipeline is run with <code>--models-dir</code>.
     </span>
   </div>
 );

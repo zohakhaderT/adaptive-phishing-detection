@@ -16,7 +16,7 @@ export default function Drift() {
       <span className="text-sm text-muted">Score {d.score} · {d.method} · {fmtDate(d.detectedAt)}</span></div>
       <p className="mt-3 text-sm">Affected features: {d.affectedFeatures.length ? d.affectedFeatures.join(", ") : "none reported"}</p>
       <p className="mt-1 text-sm text-muted">Comparing {d.currentWindow} against {d.referenceWindow}.</p></Card>
-    <Card title="Reference vs current distribution">
+    <Card title="First window vs last drifted window">
       {dist.length ? (<>
         <div className="mb-3 flex flex-wrap gap-2" role="tablist">{dist.map((x, i) => (<button key={x.feature} role="tab" aria-selected={i === sel} onClick={() => setSel(i)}
           className={`rounded border px-3 py-1 text-xs ${i === sel ? "border-drift text-drift" : "border-line text-muted"}`}>{x.feature}</button>))}</div>

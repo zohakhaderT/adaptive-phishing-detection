@@ -267,6 +267,11 @@ def _drift_status_from_dir(base_dir: Optional[Path], data_source: str) -> dict:
         (r.get("timestamp", "-") for r in reversed(rows) if _truthy(r.get("drift"))), "-"
     )
     feats = [f.strip() for f in (last.get("affected_features") or "").split("|") if f.strip()]
+    # The pipeline moves the detector's reference to the window of each model update.
+    reference_window = rows[0].get("window_id", "1")
+    for a in _read_csv_from(base_dir, "adaptation_events.csv"):
+        if _truthy(a.get("updated")) and _num(a.get("window_id")) < _num(last.get("window_id")):
+            reference_window = a.get("window_id")
     return {
         "state": state,
         "score": round(score, 4),
@@ -274,7 +279,7 @@ def _drift_status_from_dir(base_dir: Optional[Path], data_source: str) -> dict:
         "detectedAt": detected,
         "affectedFeatures": feats,
         "currentWindow": f"Window {last.get('window_id', '?')}",
-        "referenceWindow": f"Window {rows[0].get('window_id', '1')}",
+        "referenceWindow": f"Window {reference_window}",
         "dataSource": data_source,
     }
 

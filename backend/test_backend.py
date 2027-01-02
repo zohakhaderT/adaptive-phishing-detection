@@ -634,3 +634,18 @@ def test_format_warning_for_unvalidated_url_shapes():
         assert res["formatWarning"] is True, unvalidated
         expected = "PHISHING" if res["phishingProbability"] >= 0.5 else "LEGITIMATE"
         assert res["prediction"] == expected
+
+
+def test_drift_reference_window_follows_model_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    (tmp_path / "drift_events.csv").write_text(
+        "window_id,drift,score,timestamp,f1,affected_features\n"
+        "1,false,0.0,2027-01-01T10:00:00Z,0.99,\n"
+        "5,true,0.44,2027-01-01T10:05:00Z,0.28,url_length\n"
+        "6,false,0.06,2027-01-01T10:10:00Z,0.95,\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(services, "RESULTS_DIR", tmp_path)
+    assert client.get("/drift/status").json()["referenceWindow"] == "Window 1"
+
+    (tmp_path / "adaptation_events.csv").write_text("window_id,updated\n5,true\n", encoding="utf-8")
+    assert client.get("/drift/status").json()["referenceWindow"] == "Window 5"
