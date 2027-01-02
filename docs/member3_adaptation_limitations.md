@@ -2,9 +2,10 @@
 
 > **Status:** Experimental — M3 adapted models are experimental and **not approved for live deployment**.
 
-## Why the Validation Gate Rejects Updates on the Demo Stream
-- When `validation_enabled=True`, the validation gate anchors candidate models against `data/validation/validation.csv` (`baseline_fixed_macro_f1 = 0.994993`) with `validation_fixed_macro_f1_tolerance = 0.005` (~0.5% macro-F1).
-- On the demo stream, adapting on small drifted batches causes an observed fixed-validation macro-F1 drop of **~0.009**, which exceeds the `0.005` tolerance and causes `fixed_macro_f1_anchored` to reject every update.
+## Validation Gate Status
+- With the previous base model, `validation_enabled=True` rejected every update on the demo stream (fixed-validation macro-F1 drop of about 0.009 against a 0.005 tolerance).
+- With the current base model, the gate accepted one update at seeds 0 and 42. The tolerance was not retuned.
+- The fixed validation set has only the old narrow URL format, so passing the gate does not show that a model is safe.
 
 ## Disabling Validation (`validation_enabled=False`)
 - `validation_enabled` defaults to `False` in `adaptation/config.py` and `config.yaml` so experimental adaptation updates can proceed on the demo stream.
@@ -16,3 +17,4 @@
   - `https://www.paypa1-secure.com`
   - `https://www.sbi-kyc-update.in`
 - Existing tests for these URLs only verify finite feature extraction and valid probability output shape/range, not phishing detection.
+- With the current base model, an adapted model (seed 42) also calls `https://www.google.com/` phishing.

@@ -2,7 +2,7 @@
 
 Detects phishing URLs from lexical and structural URL features with XGBoost, watches the incoming data for drift, and updates the model when drift is found.
 
-> **Read [Limitations](#limitations) before quoting any score.** The results come from simulated drift and simulated analyst labels, and the base model has learned a shortcut in the dataset.
+> **Read [Limitations](#limitations) before quoting any score.** Drift and analyst labels in the adaptation results are simulated, and the model is not reliable for every kind of URL.
 
 ## How it works
 
@@ -38,7 +38,7 @@ On Windows, if activation is blocked, first run `Set-ExecutionPolicy -Scope Proc
 ## Run the pipeline
 
 ```bash
-python main_pipeline.py --models-dir models   # real data, publishes the adapted model
+python main_pipeline.py                        # real data, does not publish a model
 python main_pipeline.py --demo                # synthetic data, not real results
 ```
 
@@ -50,7 +50,7 @@ Defaults: M2 stream and detector, M3 adaptation in `analyst_verified` mode.
 | `--drift-kind` | `sudden` (default), `gradual` |
 | `--seed` | integer, default 42 |
 | `--out-dir` | default `evaluation/results` |
-| `--models-dir` | publish adapted models here (not allowed with `--demo`) |
+| `--models-dir` | publish adapted models here; experimental, see Limitations (not allowed with `--demo`) |
 
 Results are written to `evaluation/results/`: `comparison.md`, `comparison.csv`, and drift and adaptation logs.
 
@@ -82,7 +82,7 @@ The web app has three pages connected to the API: Dashboard, URL Scanner and Dri
 - **Stream:** 12 windows of 500 URLs. From window 5, a random positive offset is added to six features (URL, hostname and path length; number of digits, hyphens and subdomains) and the result is rounded. With severity 0.8 the offset averages about 0.8 times the feature mean plus one standard deviation. This is not simple multiplication.
 - **Static:** never updated.
 - **Periodic:** retrained every 4 windows on the labelled URLs of the last 3 windows.
-- **Adaptive:** updated only when drift is detected. A simulated analyst reveals the true labels of the 25 most uncertain URLs in that window. Replay memory is also seeded with 522 labelled rows (261 per class) from M3's development partition, which is separate from the stream.
+- **Adaptive:** updated only when drift is detected. A simulated analyst reveals the true labels of 25 URLs sampled at random (seeded) from that window. Replay memory is also seeded with 522 labelled rows (261 per class) from M3's development partition, which is separate from the stream.
 
 ## Results
 
@@ -90,15 +90,14 @@ Mean ± standard deviation over 5 seeds (0 to 4).
 
 | Drift | Strategy | Macro F1 | Phishing recall | Precision | Stream labels used |
 |---|---|---|---|---|---|
-| Sudden | Static | 0.577 ± 0.003 | 0.997 | 0.487 | 0 |
-| Sudden | Periodic | 0.794 ± 0.004 | 0.992 | 0.655 | 3000 |
-| Sudden | Adaptive | **0.908 ± 0.021** | 0.990 | 0.818 | 25 |
-| Gradual | Static | 0.688 ± 0.003 | 0.996 | 0.557 | 0 |
-| Gradual | Periodic | 0.892 ± 0.003 | 0.991 | 0.789 | 3000 |
-| Gradual | Adaptive | 0.878 ± 0.061 | 0.991 | 0.775 | about 95 |
+| Sudden | Static | 0.573 ± 0.001 | 0.979 | 0.483 | 0 |
+| Sudden | Periodic | 0.787 ± 0.003 | 0.975 | 0.651 | 3000 |
+| Sudden | Adaptive | **0.928 ± 0.007** | 0.972 | 0.866 | 25 |
+| Gradual | Static | 0.680 ± 0.002 | 0.967 | 0.551 | 0 |
+| Gradual | Periodic | 0.884 ± 0.002 | 0.973 | 0.786 | 3000 |
+| Gradual | Adaptive | **0.957 ± 0.014** | 0.966 | 0.932 | about 95 |
 
-- Under sudden drift, adaptive scored higher than periodic in all 5 seeds.
-- Under gradual drift, adaptive averaged slightly below periodic and varied much more between seeds (0.79 to 0.96).
+- Adaptive scored higher than periodic in all 5 seeds, for both drift types.
 - "Stream labels used" does not include the 522 replay seed rows, which only the adaptive strategy gets by default (`--periodic-seed` gives them to periodic too).
 - Each adaptive update fits a new model from scratch on the new labels plus up to 500 replay rows. It does not keep the base model's training data.
 - Replay memory is deleted and reseeded at the start of every run.
@@ -115,19 +114,33 @@ python evaluation/summarise_seeds.py
 
 ## Limitations
 
-### The base model learned a dataset shortcut
-**External test (URL-Phish, 114,634 URLs after removing URLs already in PhiUSIIL):** the base model flagged 94.0% of legitimate URLs as phishing (phishing recall 98.6%, macro F1 0.187). Every legitimate `http://` URL was flagged. A candidate model trained with extra legitimate URLs still flagged 91.6% and is not used. See `evaluation/M1_REVIEWER_INVESTIGATION.md`.
+### Cross-domain performance of the base model
 
-**Experiment (`python -m models.train_mixed`, not used by the app):** adding LegitPhish and 60% of URL-Phish domains to training lowered false positives on the held-out URL-Phish domains from 94.0% to 8.7%, but phishing recall on the PhiUSIIL test fell from 99.2% to 85.5%. Part of the gain comes from URL formatting (trailing slashes), and many legitimate deep links are still flagged. URL-Phish is no longer an independent test for this candidate.
+The base model was retrained with varied URL formats and extra sources. On registered domains not used in training (64,356 URLs):
 
-**Do not quote the 99.6% grouped accuracy as real-world performance.**
+| Model | Genuine URLs wrongly flagged | Phishing recall | Accuracy |
+|---|---|---|---|
+| Previous | 39.4% | 99.0% | 71.2% |
+| **Current (16 features)** | **3.7%** | 92.6% | 95.3% |
 
-- In the dataset, every legitimate URL is an `https://www.<domain>` homepage with no path or query.
-- A rule with no model ("legitimate if HTTPS, has a subdomain, and has no path or query") scores 99.32% on the grouped test split, against 99.62% for XGBoost.
-- On 8 hand-picked legitimate URLs, the model marked 7 as phishing.
-- A real fix needs more varied legitimate URLs and retraining.
+- The gain in false alarms costs phishing recall: about 7 in 100 phishing URLs are missed, against 1 before.
+- The overall figure is helped by the easier PhiUSIIL URLs. On URL-Phish alone, about 8% of genuine URLs are still flagged.
+- False alarms are higher for genuine URLs with a path (about 9%) or a query or fragment (about 25%). `https://github.com/torvalds/linux` is still flagged.
+- URL-Phish was used partly in training (other domains), so it is not a fully independent dataset.
+- Results by website category (banking, education, government and so on) have **not** been evaluated. Do not claim the model works for all domains.
 
-Reproduce with `python evaluation/ablation_path_features.py`.
+Numbers are in `evaluation/m1_experiment_results.json`. `evaluation/M1_REVIEWER_INVESTIGATION.md` describes the previous model.
+
+### Drift on a second real source
+
+`python experiments/real_source_drift.py` compares 500-URL windows with the PhiUSIIL training data.
+
+| URL-Phish windows that raise an alarm | Natural class mix | Matched class mix |
+|---|---|---|
+| URLs as written | 100% | 98% |
+| Scheme, `www.` and trailing slash removed | 2% | 48% |
+
+PhiUSIIL control windows raised no alarm. Much of the difference between the two sources is URL formatting. See `docs/member2_drift_detection.md`.
 
 ### The experiment is a simulation
 
@@ -140,9 +153,10 @@ Reproduce with `python evaluation/ablation_path_features.py`.
 ### Adaptation
 
 - Results use `analyst_verified` mode. Label-free (`pseudo`) mode is not recommended: its training labels come from the model's own predictions, which are unreliable under drift.
-- M3's validation gate is off by default and was not used for the results table above. With `M3_VALIDATE=1` and `--model data/validation/baseline_validation_safe.joblib`, adaptive macro F1 averaged 0.926 (sudden) and 0.908 (gradual) over seeds 0 to 4, and some gradual updates were rejected. Its validation set uses the same shift function as the stream, so this is optimistic about unknown drift.
-- On the clean (undrifted) grouped test split, the model published by `python main_pipeline.py --models-dir models` (seed 42) scored macro F1 0.9939 against 0.9960 for the base model; phishing recall fell from 0.9915 to 0.9852 (`python evaluation/clean_data_check.py`).
-- Giving periodic retraining the same 522 seed rows (`--periodic-seed`) barely changed it at seed 42: macro F1 0.7978 against 0.7971.
+- M3's validation gate is off by default and was not used for the results table above. With `M3_VALIDATE=1` and `--model data/validation/baseline_validation_safe.joblib` (a previous-style model), sudden-drift adaptive macro F1 averaged 0.933 over seeds 0 to 4. The drift validation set uses the same shift function as the stream, so this is optimistic about unknown drift.
+- **Adapted models are experimental and must not be used for live scanning.** Adaptation trains on old-style replay data, so the adapted model falls back to the format shortcut: at seed 42 it called `https://www.google.com/` phishing, and `https://www.paypa1-secure.com` and `https://www.sbi-kyc-update.in` legitimate. The gate does not test for this.
+- On the clean (undrifted) grouped test split, the adapted model (seed 42) scored macro F1 0.9939 against 0.9730 for the base model. This split has the same narrow URL format as the old data, so it does not show the problem above.
+- Giving periodic retraining the same 522 seed rows (`--periodic-seed`) barely changed it at seed 42: macro F1 0.7900 against 0.7894.
 
 ### Data and evaluation
 
@@ -155,16 +169,13 @@ Reproduce with `python evaluation/ablation_path_features.py`.
 
 > The `url` column contains real phishing URLs from the dataset. Do not open them.
 
-The committed model files are the reference. **Do not retrain unless you mean to replace them:** a rebuild on Linux with Python 3.13 gave different models, with phishing probabilities differing by up to 0.21. The committed models were built on Python 3.14.0.
+The committed model files are the reference. **Do not retrain unless you mean to replace them.**
 
-To rebuild anyway, download `PhiUSIIL_Phishing_URL_Dataset.csv` from the UCI Machine Learning Repository into `data/raw/`. The copy used here has SHA-256 `a236549cd369cd80bd478ff8e1779cbf44c58d5c3f79f7a51a1adbed7d06d1c6`. Then run:
+The current base model (`models/xgboost_grouped.json` and `.joblib`) is the 16-feature candidate from `python -m models.train_m1_experiment`, which writes to `models/candidate/`. That script compares against the production model, so running it again now overwrites `evaluation/m1_experiment_results.json` with a comparison of the current model against itself.
 
-```bash
-python -m features.build_features
-python -m models.train          # overwrites the committed models
-```
+`python -m models.train` overwrites the production model with the **previous** approach. Do not run it unless you mean to go back.
 
-Tell the team if you do, because the validation and replay files in `data/` would need to be rebuilt too.
+To rebuild `features.csv`, download `PhiUSIIL_Phishing_URL_Dataset.csv` from the UCI Machine Learning Repository into `data/raw/` (SHA-256 `a236549cd369cd80bd478ff8e1779cbf44c58d5c3f79f7a51a1adbed7d06d1c6`) and run `python -m features.build_features`.
 
 ## Label convention
 
