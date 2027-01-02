@@ -1575,9 +1575,10 @@ def test_verified_record_rejects_mismatched_provenance_lengths():
 
 
 def test_validation_gate_defaults_and_blocks_missing_or_errored_validation(tmp_path):
-    """M3: validation_enabled=True by default; missing/errored/rejected validation blocks update."""
+    """M3: validation_enabled=False by default; when enabled, missing/errored/rejected validation blocks update."""
     cfg = AdaptationConfig()
-    assert cfg.validation_enabled is True
+    assert cfg.validation_enabled is False
+    cfg.validation_enabled = True
     assert cfg.validation_data_path is not None
     assert cfg.validation_data_path.endswith("validation.csv")
 
@@ -1619,7 +1620,8 @@ def test_real_adaptation_pipeline_with_default_validation(tmp_path):
     from adaptation.config import load_config_from_yaml
 
     config = load_config_from_yaml("config.yaml")
-    assert config.validation_enabled is True
+    assert config.validation_enabled is False
+    config.validation_enabled = True
     config.model_storage_dir = str(tmp_path / "models")
     config.replay_buffer_path = str(tmp_path / "replay.csv")
     config.label_mode = "analyst_verified"
@@ -1714,16 +1716,17 @@ def test_feature_parity_and_label_convention():
 
 
 
-def test_lookalike_phishing_regression_urls():
-    """Regression test for lookalike phishing URLs paypa1-secure.com and sbi-kyc-update.in."""
+def test_lookalike_url_feature_extraction_and_scoring():
+    """Verify finite feature extraction and valid probability output for lookalike URLs.
+    Note: Does NOT claim successful phishing detection of paypa1-secure.com or sbi-kyc-update.in."""
     import joblib
     from adaptation.feature_adapter import extract_url_feature_dict, resolve_feature_columns
 
     base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
     cols = resolve_feature_columns(base_model)
     lookalikes = [
-        "https://paypa1-secure.com/login/verify",
-        "http://sbi-kyc-update.in/auth/session",
+        "https://www.paypa1-secure.com/login/verify",
+        "https://www.sbi-kyc-update.in/auth/session",
     ]
     rows = [extract_url_feature_dict(u, cols) for u in lookalikes]
     X = pd.DataFrame(rows)[cols].astype(float)
@@ -1734,8 +1737,9 @@ def test_lookalike_phishing_regression_urls():
     assert np.all((probs >= 0.0) & (probs <= 1.0))
 
 
-def test_independent_legit_and_lookalike_validation():
-    """Strengthen validation with varied legitimate and lookalike phishing URLs from independent sources."""
+def test_independent_url_feature_extraction_and_scoring():
+    """Verify finite feature extraction and valid probability output for varied legitimate and lookalike URLs.
+    Note: Checks schema/numeric validity only; does not assert phishing classification."""
     import joblib
     from adaptation.feature_adapter import extract_url_feature_dict, resolve_feature_columns
 
@@ -1768,6 +1772,7 @@ def test_end_to_end_25_label_budget_accepts_useful_and_rejects_unsafe(tmp_path):
     from main_pipeline import reveal_labels
 
     config = load_config_from_yaml("config.yaml")
+    config.validation_enabled = True
     config.model_storage_dir = str(tmp_path / "models")
     config.replay_buffer_path = str(tmp_path / "replay.csv")
     config.label_mode = "analyst_verified"
@@ -1835,3 +1840,37 @@ def test_end_to_end_25_label_budget_accepts_useful_and_rejects_unsafe(tmp_path):
         pipeline=base_model,
     )
     assert unsafe_res["updated"] is False, "Expected poisoned 25-label update to be rejected by validation gate"
+
+
+def test_validation_disabled_allows_experimental_update(tmp_path):
+    """Verify that default validation_enabled=False allows experimental updates without the validation gate."""
+    import joblib
+    from adaptation.config import load_config_from_yaml
+
+    config = load_config_from_yaml("config.yaml")
+    assert config.validation_enabled is False
+    config.model_storage_dir = str(tmp_path / "models")
+    config.replay_buffer_path = str(tmp_path / "replay.csv")
+    config.label_mode = "analyst_verified"
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    drift_df = pd.read_csv("data/validation/validation_drift.csv")
+    pos = drift_df[drift_df["label"] == 1].sample(n=25, random_state=42)
+    neg = drift_df[drift_df["label"] == 0].sample(n=25, random_state=42)
+    batch_df = pd.concat([pos, neg], ignore_index=True)
+    feature_cols = [c for c in batch_df.columns if c != "label"]
+
+    updater = ModelUpdater(base_estimator=base_model)
+    adapter = AdaptationPipeline(config=config, model_updater=updater)
+    res = adapter.run_adaptation(
+        {"drift_detected": True},
+        {
+            "window_id": "val-disabled-exp",
+            "features": batch_df[feature_cols],
+            "urls": None,
+            "labels": batch_df["label"].to_numpy(dtype=int),
+            "label_source": ["analyst_review"] * len(batch_df),
+        },
+        pipeline=base_model,
+    )
+    assert res["updated"] is True

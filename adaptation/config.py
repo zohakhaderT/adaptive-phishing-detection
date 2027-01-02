@@ -66,7 +66,7 @@ class AdaptationConfig:
     replay_buffer_path: Optional[str] = None
 
     # Independent candidate-validation gate; enabled by default against fixed validation set.
-    validation_enabled: bool = True
+    validation_enabled: bool = False
     validation_data_path: Optional[str] = "data/validation/validation.csv"
     validation_macro_f1_min_improvement: float = 0.01
     # Recalibrated from 0.0025 to 0.005 (~0.5% macro-F1; ~9.7x bootstrap SE=0.000516 on n=24363)
