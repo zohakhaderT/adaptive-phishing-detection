@@ -109,6 +109,41 @@ def _sanitize_url_for_log(url: str) -> str:
     return clean[:80] + ("..." if len(clean) > 80 else "")
 
 
+_DRIFT_WARNING_MIN = 0.1875
+
+
+def _drift_alert_threshold() -> float:
+    try:
+        from drift.config import load_drift_config
+
+        return float(load_drift_config().drift_score_threshold)
+    except Exception:
+        return 0.25
+
+
+def _is_warning_score(score: float, drift_threshold: float) -> bool:
+    return _DRIFT_WARNING_MIN <= score < drift_threshold
+
+
+def _has_unvalidated_format(url: str) -> bool:
+    """Return True unless URL is shaped strictly like https://www.domain (no path, query, or trailing slash)."""
+    s = url.strip()
+    if "?" in s or "#" in s:
+        return True
+    p = urlparse(s)
+    host = (p.hostname or "").lower()
+    return not (
+        p.scheme.lower() == "https"
+        and p.netloc.lower() == host
+        and host.startswith("www.")
+        and len(host) > 4
+        and p.path == ""
+        and p.query == ""
+        and p.params == ""
+        and p.fragment == ""
+    )
+
+
 def _risk(p_phish: float) -> str:
     if p_phish < 0.3:
         return "LOW"
@@ -191,6 +226,7 @@ def _analyze_urls(urls: list[str]) -> list[dict]:
                     snap.feature_columns, feats, snap.feature_importances
                 ),
                 "explanationSource": explanation_source,
+                "formatWarning": _has_unvalidated_format(url),
             }
         )
 
@@ -223,11 +259,12 @@ def _drift_status_from_dir(base_dir: Optional[Path], data_source: str) -> dict:
         }
     last = rows[-1]
     score = _num(last.get("score"))
+    drift_threshold = _drift_alert_threshold()
     state = (
         "DRIFT DETECTED"
         if _truthy(last.get("drift"))
         else "WARNING"
-        if score >= 0.4
+        if _is_warning_score(score, drift_threshold)
         else "STABLE"
     )
     detected = next(
@@ -259,10 +296,17 @@ def drift_history() -> list:
     adapt = {
         r.get("window_id"): r for r in _read_csv_from(base_dir, "adaptation_events.csv")
     }
+    drift_threshold = _drift_alert_threshold()
     for r in _read_csv_from(base_dir, "drift_events.csv"):
         wid, score = r.get("window_id", "?"), _num(r.get("score"))
         drift = _truthy(r.get("drift"))
-        kind = "Drift Detected" if drift else "Warning" if score >= 0.4 else "Stable"
+        kind = (
+            "Drift Detected"
+            if drift
+            else "Warning"
+            if _is_warning_score(score, drift_threshold)
+            else "Stable"
+        )
         events.append(
             {
                 "period": f"Window {wid}",
