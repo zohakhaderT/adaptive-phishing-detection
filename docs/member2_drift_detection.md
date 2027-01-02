@@ -317,3 +317,29 @@ for window in generate_stream(stream_df, drift_type="sudden", config=cfg):
 ```
 # label_convention is required; a wrong value silently inverts all labels.
 
+---
+
+## 9. Real-Source Cross-Domain Drift Validation (`experiments/real_source_drift.py`)
+
+To test PSI drift detection without synthetic feature offsets, `experiments/real_source_drift.py` compares `500`-row windows against the PhiUSIIL grouped training split (`179,696` rows, `44.02%` phishing) using the unchanged `config.yaml` thresholds (`psi_feature_threshold = 0.20`, `drift_score_threshold = 0.25`, `fraction_shifted`):
+
+- **Control (`phiusiil_control`):** Windows from PhiUSIIL `grouped_split == "test"` (`56,099` rows) to measure False Alarm Rate (FAR).
+- **Real shift (`external_url_phish`):** Windows from `data/external/test_urls.csv` after removing `595` exact URL overlaps with PhiUSIIL (`114,634` rows remaining), extracted via `features.feature_extractor.extract_features` (URLs treated strictly as text), to measure Detection Rate (TPR).
+- **Conditions:** Evaluated across `5` seeds (`0..4`, `20` windows/seed = `100` windows/condition) under both **natural** and **matched** (`44.00%` phishing) class mixes, and under both **raw** URLs and **format-normalised** URLs (scheme, leading `www.`, and trailing slashes stripped from reference, control, and external URLs before feature extraction).
+
+| URL Format | Class Mix | Source | Alert Rate (Mean ± Std) | Mean Drift Score | Shifted Features (Windows Out of 100) |
+|---|---|---|---:|---:|---|
+| Raw | Natural | `phiusiil_control` (FAR) | `0.0000 ± 0.0000` | `0.1256` | `url_length` (100), `hostname_length` (100), `num_subdomains` (1) |
+| Raw | Natural | `external_url_phish` (TPR) | `1.0000 ± 0.0000` | `0.3362` | `hostname_length` (100), `path_length` (100), `num_slashes` (100), `uses_https` (100), `url_length` (61), `num_subdomains` (58), `num_dots` (19) |
+| Raw | Matched | `phiusiil_control` (FAR) | `0.0000 ± 0.0000` | `0.1263` | `url_length` (100), `hostname_length` (100), `num_subdomains` (2) |
+| Raw | Matched | `external_url_phish` (TPR) | `0.9800 ± 0.0245` | `0.3312` | `hostname_length` (100), `path_length` (100), `num_slashes` (100), `num_subdomains` (97), `num_dots` (86), `url_length` (41), `uses_https` (6) |
+| Format-normalised | Natural | `phiusiil_control` (FAR) | `0.0000 ± 0.0000` | `0.1250` | `url_length` (100), `hostname_length` (100) |
+| Format-normalised | Natural | `external_url_phish` (TPR) | `0.0200 ± 0.0245` | `0.1313` | `hostname_length` (100), `url_length` (75), `num_slashes` (28), `num_subdomains` (7) |
+| Format-normalised | Matched | `phiusiil_control` (FAR) | `0.0000 ± 0.0000` | `0.1250` | `url_length` (100), `hostname_length` (100) |
+| Format-normalised | Matched | `external_url_phish` (TPR) | `0.4800 ± 0.0748` | `0.2131` | `num_slashes` (100), `url_length` (92), `hostname_length` (91), `path_length` (39), `num_subdomains` (19) |
+
+**Findings:**
+- The PhiUSIIL grouped control **always** flags `url_length` (100/100) and `hostname_length` (100/100) in every condition (`drift_score = 0.1250`), because the grouped split separates distinct feature vectors between train and test.
+- Most of the raw external detection disappears after format normalisation: under the natural class mix, external TPR drops from `1.0000` to `0.0200` (**98% of alerts disappear**); under the matched class mix, external TPR drops from `0.9800` to `0.4800` (**51% of alerts disappear**, 50 of 98 alerts). Thus, a large share of the raw cross-source PSI signal is driven by URL formatting conventions (`http://` vs `https://`, `www.`, trailing `/`) rather than domain/structural differences alone.
+- Per-window scores and shifted features are written to `evaluation/results/real_source_drift_windows.csv` and `evaluation/results/real_source_drift_summary.json`. This validates M2 drift detection only and does not claim classifier recovery (which requires M3).
+
