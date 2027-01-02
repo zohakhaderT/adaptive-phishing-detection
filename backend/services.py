@@ -126,22 +126,18 @@ def _is_warning_score(score: float, drift_threshold: float) -> bool:
 
 
 def _has_unvalidated_format(url: str) -> bool:
-    """Return True unless URL is shaped strictly like https://www.domain (no path, query, or trailing slash)."""
+    """Return True for URL shapes where the model is less reliable or unmeasured:
+    a non-root path, query, fragment, username or port. Scheme, ``www.`` and a
+    root trailing slash do not matter."""
     s = url.strip()
     if "?" in s or "#" in s:
         return True
-    p = urlparse(s)
-    host = (p.hostname or "").lower()
-    return not (
-        p.scheme.lower() == "https"
-        and p.netloc.lower() == host
-        and host.startswith("www.")
-        and len(host) > 4
-        and p.path == ""
-        and p.query == ""
-        and p.params == ""
-        and p.fragment == ""
-    )
+    try:
+        p = urlparse(s if "://" in s else f"//{s}")
+        port = p.port
+    except ValueError:
+        return True
+    return "@" in p.netloc or port is not None or p.path not in ("", "/") or bool(p.params)
 
 
 def _risk(p_phish: float) -> str:

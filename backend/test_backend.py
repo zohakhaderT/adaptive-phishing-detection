@@ -614,15 +614,19 @@ def test_drift_warning_threshold_band(tmp_path: Path, monkeypatch: pytest.Monkey
 
 
 def test_format_warning_for_unvalidated_url_shapes():
-    ok = client.post("/predict", json={"url": "https://www.wikipedia.org"}).json()
-    assert ok["formatWarning"] is False
-
-    for unvalidated in (
+    for plain in (
+        "https://www.wikipedia.org",
         "https://www.wikipedia.org/",
         "http://www.wikipedia.org",
         "https://wikipedia.org",
+    ):
+        res = client.post("/predict", json={"url": plain}).json()
+        assert res["formatWarning"] is False, plain
+
+    for unvalidated in (
         "https://www.wikipedia.org/wiki/Python",
         "https://www.wikipedia.org?q=1",
+        "https://www.wikipedia.org/#top",
         "https://user@www.wikipedia.org",
         "https://www.wikipedia.org:8080",
     ):
