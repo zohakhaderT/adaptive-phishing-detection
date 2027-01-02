@@ -109,6 +109,37 @@ def _sanitize_url_for_log(url: str) -> str:
     return clean[:80] + ("..." if len(clean) > 80 else "")
 
 
+_DRIFT_WARNING_MIN = 0.1875
+
+
+def _drift_alert_threshold() -> float:
+    try:
+        from drift.config import load_drift_config
+
+        return float(load_drift_config().drift_score_threshold)
+    except Exception:
+        return 0.25
+
+
+def _is_warning_score(score: float, drift_threshold: float) -> bool:
+    return _DRIFT_WARNING_MIN <= score < drift_threshold
+
+
+def _has_unvalidated_format(url: str) -> bool:
+    """Return True for URL shapes where the model is less reliable or unmeasured:
+    a non-root path, query, fragment, username or port. Scheme, ``www.`` and a
+    root trailing slash do not matter."""
+    s = url.strip()
+    if "?" in s or "#" in s:
+        return True
+    try:
+        p = urlparse(s if "://" in s else f"//{s}")
+        port = p.port
+    except ValueError:
+        return True
+    return "@" in p.netloc or port is not None or p.path not in ("", "/") or bool(p.params)
+
+
 def _risk(p_phish: float) -> str:
     if p_phish < 0.3:
         return "LOW"
@@ -191,6 +222,7 @@ def _analyze_urls(urls: list[str]) -> list[dict]:
                     snap.feature_columns, feats, snap.feature_importances
                 ),
                 "explanationSource": explanation_source,
+                "formatWarning": _has_unvalidated_format(url),
             }
         )
 
@@ -223,17 +255,23 @@ def _drift_status_from_dir(base_dir: Optional[Path], data_source: str) -> dict:
         }
     last = rows[-1]
     score = _num(last.get("score"))
+    drift_threshold = _drift_alert_threshold()
     state = (
         "DRIFT DETECTED"
         if _truthy(last.get("drift"))
         else "WARNING"
-        if score >= 0.4
+        if _is_warning_score(score, drift_threshold)
         else "STABLE"
     )
     detected = next(
         (r.get("timestamp", "-") for r in reversed(rows) if _truthy(r.get("drift"))), "-"
     )
     feats = [f.strip() for f in (last.get("affected_features") or "").split("|") if f.strip()]
+    # The pipeline moves the detector's reference to the window of each model update.
+    reference_window = rows[0].get("window_id", "1")
+    for a in _read_csv_from(base_dir, "adaptation_events.csv"):
+        if _truthy(a.get("updated")) and _num(a.get("window_id")) < _num(last.get("window_id")):
+            reference_window = a.get("window_id")
     return {
         "state": state,
         "score": round(score, 4),
@@ -241,7 +279,7 @@ def _drift_status_from_dir(base_dir: Optional[Path], data_source: str) -> dict:
         "detectedAt": detected,
         "affectedFeatures": feats,
         "currentWindow": f"Window {last.get('window_id', '?')}",
-        "referenceWindow": f"Window {rows[0].get('window_id', '1')}",
+        "referenceWindow": f"Window {reference_window}",
         "dataSource": data_source,
     }
 
@@ -259,10 +297,17 @@ def drift_history() -> list:
     adapt = {
         r.get("window_id"): r for r in _read_csv_from(base_dir, "adaptation_events.csv")
     }
+    drift_threshold = _drift_alert_threshold()
     for r in _read_csv_from(base_dir, "drift_events.csv"):
         wid, score = r.get("window_id", "?"), _num(r.get("score"))
         drift = _truthy(r.get("drift"))
-        kind = "Drift Detected" if drift else "Warning" if score >= 0.4 else "Stable"
+        kind = (
+            "Drift Detected"
+            if drift
+            else "Warning"
+            if _is_warning_score(score, drift_threshold)
+            else "Stable"
+        )
         events.append(
             {
                 "period": f"Window {wid}",
