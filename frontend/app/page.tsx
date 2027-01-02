@@ -25,6 +25,6 @@ export default function Dashboard() {
       <StatusCard label="Phishing recall" value={pct(s.phishingRecall)} hint="Share of phishing URLs correctly flagged" />
       <StatusCard label="Macro F1" value={pct(s.macroF1)} hint="F1 averaged over both classes" />
       <StatusCard label="URLs analyzed" value={s.urlsAnalyzed.toLocaleString()} />
-      <StatusCard label="Last pipeline adaptation" value={fmtDate(s.lastAdaptation)} hint={s.lastPipelineVersion ? `Latest logged pipeline version: ${s.lastPipelineVersion}` : "No pipeline adaptation logged yet"} />
+      <StatusCard label="Last pipeline adaptation" value={s.lastAdaptation} hint={s.lastPipelineVersion ? `Latest logged pipeline version: ${s.lastPipelineVersion}` : "No pipeline adaptation logged yet"} />
       <StatusCard label="Served model version" value={s.servedVersion} tone={servedTone} hint="Version currently loaded by the API ModelRegistry" /></div></div>);
 }
