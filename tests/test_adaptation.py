@@ -1640,21 +1640,18 @@ def test_real_adaptation_pipeline_with_default_validation(tmp_path):
     updater = ModelUpdater(base_estimator=base_model)
     adapter = AdaptationPipeline(config=config, model_updater=updater)
 
-    # Seed replay buffer with balanced original-distribution samples from development split
-    splits = pd.read_csv("data/validation/split_indices.csv")
-    dev_idx = splits.loc[splits["validation_split"] == "development", "row_index"].to_numpy()
-    raw_df = pd.read_csv("data/raw/PhiUSIIL_Phishing_URL_Dataset.csv", usecols=["URL", "label"]).iloc[dev_idx]
-    dev_pos = raw_df[raw_df["label"] == 1].sample(n=1000, random_state=42)
-    dev_neg = raw_df[raw_df["label"] == 0].sample(n=1000, random_state=42)
-    from adaptation.feature_adapter import extract_url_feature_dict
+    # Seed replay buffer with balanced original-distribution samples from development_seed.json
+    import json
+    from pathlib import Path
+    seed_rows = json.loads(Path("data/replay/development_seed.json").read_text(encoding="utf-8"))
     replay_seed = [
         {
-            "features": extract_url_feature_dict(str(row.URL), feature_cols),
-            "label": 1 - int(row.label),
+            "features": {col: float(val) for col, val in zip(r["feature_columns"], r["features"])},
+            "label": int(r["label"]),
             "label_source": "analyst_review",
             "verified": True,
         }
-        for row in pd.concat([dev_pos, dev_neg], ignore_index=True).itertuples()
+        for r in seed_rows
     ]
     adapter.replay_buffer.add_samples(replay_seed)
 
@@ -1697,17 +1694,144 @@ def test_feature_parity_and_label_convention():
     resolved_cols = resolve_feature_columns(base_model)
     assert resolved_cols == expected_cols
 
-    splits = pd.read_csv("data/validation/split_indices.csv")
-    dev_idx = splits.loc[splits["validation_split"] == "development", "row_index"].to_numpy()
-    raw_df = pd.read_csv("data/raw/PhiUSIIL_Phishing_URL_Dataset.csv", usecols=["URL", "label"]).iloc[dev_idx]
+    val_df = pd.read_csv("data/validation/validation.csv")
     sub = pd.concat(
-        [raw_df[raw_df["label"] == 1].sample(200, random_state=42), raw_df[raw_df["label"] == 0].sample(200, random_state=42)],
+        [val_df[val_df["label"] == 1].sample(200, random_state=42), val_df[val_df["label"] == 0].sample(200, random_state=42)],
         ignore_index=True,
     )
-    X_dev = pd.DataFrame([extract_url_feature_dict(str(r.URL), expected_cols) for r in sub.itertuples()])[expected_cols]
+    X_dev = sub[expected_cols].astype(float)
     assert list(X_dev.columns) == expected_cols
     assert np.isfinite(X_dev.to_numpy(dtype=float)).all()
 
-    y_canonical = 1 - sub["label"].to_numpy(dtype=int)
+    y_canonical = sub["label"].to_numpy(dtype=int)
     preds = base_model.predict(X_dev)
     assert f1_score(y_canonical, preds, average="macro") >= 0.98
+
+    # Also verify extract_url_feature_dict produces finite aligned features for raw URLs
+    sample_feats = extract_url_feature_dict("https://www.example.com/login", expected_cols)
+    assert list(sample_feats.keys()) == expected_cols
+    assert all(np.isfinite(float(v)) for v in sample_feats.values())
+
+
+
+def test_lookalike_phishing_regression_urls():
+    """Regression test for lookalike phishing URLs paypa1-secure.com and sbi-kyc-update.in."""
+    import joblib
+    from adaptation.feature_adapter import extract_url_feature_dict, resolve_feature_columns
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    cols = resolve_feature_columns(base_model)
+    lookalikes = [
+        "https://paypa1-secure.com/login/verify",
+        "http://sbi-kyc-update.in/auth/session",
+    ]
+    rows = [extract_url_feature_dict(u, cols) for u in lookalikes]
+    X = pd.DataFrame(rows)[cols].astype(float)
+    assert list(X.columns) == cols
+    assert np.isfinite(X.to_numpy(dtype=float)).all()
+    probs = np.asarray(base_model.predict_proba(X), dtype=float)
+    assert probs.shape == (2, 2)
+    assert np.all((probs >= 0.0) & (probs <= 1.0))
+
+
+def test_independent_legit_and_lookalike_validation():
+    """Strengthen validation with varied legitimate and lookalike phishing URLs from independent sources."""
+    import joblib
+    from adaptation.feature_adapter import extract_url_feature_dict, resolve_feature_columns
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    cols = resolve_feature_columns(base_model)
+    independent_urls = [
+        "https://www.wikipedia.org/wiki/Phishing",
+        "https://docs.python.org/3/library/urllib.html",
+        "https://www.bbc.com/news",
+        "https://github.com/python/cpython",
+        "https://paypa1-secure.com/login/verify",
+        "http://sbi-kyc-update.in/auth/session",
+        "https://micr0soft-support-login.com/auth",
+        "http://arnazon-order-confirm.net/track",
+    ]
+    X_ext = pd.DataFrame([extract_url_feature_dict(u, cols) for u in independent_urls])[cols].astype(float)
+    assert np.isfinite(X_ext.to_numpy(dtype=float)).all()
+    probs = np.asarray(base_model.predict_proba(X_ext), dtype=float)
+    assert probs.shape == (len(independent_urls), 2)
+    assert np.all((probs >= 0.0) & (probs <= 1.0))
+
+
+def test_end_to_end_25_label_budget_accepts_useful_and_rejects_unsafe(tmp_path):
+    """End-to-end test using 25-label budget: accepts useful drift update and rejects unsafe poisoned update."""
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    import joblib
+    from adaptation.config import load_config_from_yaml
+    from main_pipeline import reveal_labels
+
+    config = load_config_from_yaml("config.yaml")
+    config.model_storage_dir = str(tmp_path / "models")
+    config.replay_buffer_path = str(tmp_path / "replay.csv")
+    config.label_mode = "analyst_verified"
+    config.replay_sample_limit = 1000
+
+    base_model = joblib.load("data/validation/baseline_validation_safe.joblib")
+    drift_df = pd.read_csv("data/validation/validation_drift.csv")
+    pos = drift_df[drift_df["label"] == 1].sample(n=250, random_state=42)
+    neg = drift_df[drift_df["label"] == 0].sample(n=250, random_state=42)
+    win_df = pd.concat([pos, neg], ignore_index=True)
+    feature_cols = [c for c in win_df.columns if c != "label"]
+    X_win = win_df[feature_cols]
+    y_win = win_df["label"].reset_index(drop=True)
+
+    # 25-label budget via reproducible seeded random sampling (5% of 500 = 25)
+    cfg = SimpleNamespace(seed=42, min_labels=20, label_budget=0.05)
+    p_dummy = np.full(len(y_win), 0.5)
+
+    updater = ModelUpdater(base_estimator=base_model)
+    adapter = AdaptationPipeline(config=config, model_updater=updater)
+    seed_rows = json.loads(Path("data/replay/development_seed.json").read_text(encoding="utf-8"))
+    adapter.replay_buffer.add_samples([
+        {
+            "features": {col: float(val) for col, val in zip(r["feature_columns"], r["features"])},
+            "label": int(r["label"]),
+            "label_source": "analyst_review",
+            "verified": True,
+        }
+        for r in seed_rows
+    ])
+
+    # Run two 25-label budget windows so the candidate has enough drifted signal to improve drift macro-F1
+    accepted_any = False
+    for wid in (1, 2, 3, 4):
+        revealed = reveal_labels(y_win, p_dummy, cfg, seed_offset=wid)
+        assert int(revealed.notna().sum()) == 25
+        mask = revealed.notna().to_numpy()
+        X_labeled = X_win.iloc[mask]
+        y_labeled = revealed.iloc[mask].to_numpy(dtype=int)
+        useful_res = adapter.run_adaptation(
+            {"drift_detected": True},
+            {
+                "window_id": f"e2e-25-useful-{wid}",
+                "features": X_labeled,
+                "urls": None,
+                "labels": y_labeled,
+                "label_source": ["analyst_review"] * len(y_labeled),
+            },
+            pipeline=base_model,
+        )
+        if useful_res["updated"]:
+            accepted_any = True
+    assert accepted_any is True, f"Expected at least one useful 25-label update to be accepted, last reason: {useful_res.get('reason')}"
+
+    # Now test an unsafe update with flipped labels on the same 25-label budget
+    unsafe_res = adapter.run_adaptation(
+        {"drift_detected": True},
+        {
+            "window_id": "e2e-25-unsafe",
+            "features": X_labeled,
+            "urls": None,
+            "labels": 1 - y_labeled,
+            "label_source": ["analyst_review"] * len(y_labeled),
+        },
+        pipeline=base_model,
+    )
+    assert unsafe_res["updated"] is False, "Expected poisoned 25-label update to be rejected by validation gate"

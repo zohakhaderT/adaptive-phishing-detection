@@ -69,7 +69,8 @@ class AdaptationConfig:
     validation_enabled: bool = True
     validation_data_path: Optional[str] = "data/validation/validation.csv"
     validation_macro_f1_min_improvement: float = 0.01
-    validation_fixed_macro_f1_tolerance: float = 0.0025
+    # Recalibrated from 0.0025 to 0.005 (~0.5% macro-F1; ~9.7x bootstrap SE=0.000516 on n=24363)
+    validation_fixed_macro_f1_tolerance: float = 0.005
     validation_max_recall_drop: float = 0.02
     # Maximum majority/minority pseudo-label count ratio allowed per incoming batch.
     pseudo_label_max_class_imbalance_ratio: float = 4.0

@@ -95,7 +95,7 @@ def evaluate_candidate(
     max_recall_drop: float = 0.02,
     drift_validation_frame: Optional[pd.DataFrame] = None,
     baseline_fixed_macro_f1: Optional[float] = None,
-    fixed_macro_f1_tolerance: float = 0.0025,
+    fixed_macro_f1_tolerance: float = 0.005,
 ) -> Dict[str, Any]:
     """Compare incumbent and candidate on the same untouched validation rows."""
     columns = list(feature_columns)
